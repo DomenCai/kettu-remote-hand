@@ -2,6 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import vm from 'node:vm'
 import fs from 'node:fs'
+import { fixture } from './assistants.mjs'
+import { panelFlow } from './panel-flow.mjs'
 
 const json = name => JSON.parse(fs.readFileSync(name, 'utf8'))
 const plugin = json('plugin.json')
@@ -28,7 +30,7 @@ function sandbox() {
       const kettu = {
         on(name, fn) { handlers[name] = fn },
         async call(name, ...args) {
-          calls.push(structuredClone([name, ...args]))
+          if (name !== 'network.fetch') calls.push(structuredClone([name, ...args]))
           const [key, value] = args
           switch (name) {
             case 'storage.get': return storage[key] ?? null
@@ -102,6 +104,7 @@ const settle = () => new Promise(resolve => setImmediate(resolve))
 
 test('清单、加载即连接、事件和工具并发复用，定时检测断线', async () => {
   assert.equal(plugin.version, '0.4.0')
+  assert.equal(plugin.version, json('package.json').version)
   assert.equal(ext.settings.find(s => s.key === 'apiUrl').type, 'url')
   assert.equal(ext.settings.find(s => s.key === 'apiToken').type, 'secret')
   assert.match(plugin.$schema, /1\.1\.0\/plugin\.schema/)
@@ -543,4 +546,36 @@ test('准备中并发点击及暂停，保留未知结果提示，不因重连�
   assert.ok((await prepare()).error)
   assert.equal(s.requests.filter(r => r.op === 'prepare').length, 1)
   assert.match((await s.panel()).text, /勿重复操作/)
+})
+
+test('面板经真实 HTTP 驱动双端镜像，拒绝过期预览、跨项目与暂停后操作', async t => {
+  const pair = await fixture(t, ['alpha', 'beta'])
+  const s = sandbox()
+  Object.assign(s.settings, pair.settings)
+  const sent = []
+  let loseResponse = false
+  s.fetch = async (url, init) => {
+    assert.equal(url, pair.settings.apiUrl + '/v1')
+    sent.push(JSON.parse(init.body).op)
+    const response = await fetch(url, { ...init, signal: AbortSignal.timeout(init.timeoutMs) })
+    const body = await response.text()
+    assert.ok(!body.includes(pair.settings.apiToken))
+    assert.ok(Buffer.byteLength(body) <= 256 * 1024)
+    if (loseResponse) throw Error('Timed out')
+    return { status: response.status, body }
+  }
+  s.activate()
+  await panelFlow(s, pair)
+  assert.equal(sent.filter(op => op === 'apply').length, 2)
+  const project = await projectEntry(s)
+  loseResponse = true
+  const run = () => s.act(project, 'prepare.isolated')
+  assert.match((await run()).error, /超时.*结果未知/)
+  loseResponse = false
+  assert.ok((await run()).error)
+  await s.event()
+  await s.tick(15000)
+  assert.equal(sent.filter(op => op === 'prepare').length, 3)
+  assert.equal((await pair.http({ op: 'list' })).projects[0].tasks.length, 3)
+  assert.ok(!JSON.stringify([s.storage, s.calls, await s.panel()]).includes(pair.settings.apiToken))
 })

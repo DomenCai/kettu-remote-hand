@@ -49,7 +49,7 @@ function validate(raw, creating = false) {
     (autoStart === undefined || typeof autoStart === 'boolean') && Array.isArray(projects), 'invalid config')
   const rootHome = privateHome()
   const names = new Set(), dirs = [rootHome], keys = new Set()
-  function register(dir) {
+  function register(dir, legacyRoot) {
     check(typeof dir === 'string' && path.isAbsolute(dir) && dir !== '/' && path.resolve(dir) === dir &&
       !/[\x00-\x1f\x7f]/.test(dir), 'use canonical absolute paths')
     let parent = dir
@@ -57,6 +57,8 @@ function validate(raw, creating = false) {
     check(fs.realpathSync(parent) === parent && fs.statSync(parent).isDirectory(), 'ambiguous root')
     const folded = dir.normalize('NFC').toLowerCase()
     for (const other of dirs) {
+      // 0.2 的 Hand 项目可能位于同一 Bot 控制目录下。只豁免这对严格祖先关系。
+      if (other === legacyRoot && other.startsWith(dir + '/')) continue
       const d = other.normalize('NFC').toLowerCase()
       check(!inside(d, folded) && !inside(folded, d), 'overlapping or ambiguous roots')
     }
@@ -68,7 +70,10 @@ function validate(raw, creating = false) {
     names.add(project.toLowerCase())
     register(root)
     if (role === 'hand') check(fs.statSync(root).isDirectory(), 'invalid root')
-    if (controller !== undefined) check(fs.statSync(register(controller)).isDirectory(), 'invalid controller')
+    if (controller !== undefined) {
+      const legacyRoot = legacy === true && role === 'hand' ? root : undefined
+      check(fs.statSync(register(controller, legacyRoot)).isDirectory(), 'invalid controller')
+    }
     const tasks = role === 'brain' ? register(path.join(path.dirname(root), 'tasks')) : undefined
     const keyFile = path.join(home, legacy ? 'pair.key' : 'pair-' + project + '.key')
     let key

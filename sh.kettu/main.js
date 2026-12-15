@@ -431,7 +431,7 @@ async function previewView(params) {
     fields: [field('任务', params.task), field('相对路径', name)],
     body,
     actions: ready ? [button(file.confirm, '确认写回 Hand', {
-      destructive: true, confirm: '将预览的单个文件写回 Hand 真实工作区？\n' + params.project + '\n' + name
+      destructive: true, confirm: file.prompt
     })] : []
   }
 }
@@ -550,7 +550,9 @@ async function operate({ view, action, row, params = {} }) {
     requirePanel(result.changes.length === 1 && c.name === name, expired)
     requirePanel(c.state !== 'ready' || (typeof result.review === 'string' && result.review &&
       typeof c.patch === 'string' && c.patch.trim()), '缺少完整预览，禁止写回')
-    preview = { id, project, task, name, state: c.state, body: patchBody(c.patch || '无可显示的镜像补丁'),
+    const prompt = '将预览的单个文件写回 Hand 真实工作区？\n' + project + '\n' + name
+    requirePanel(c.state !== 'ready' || prompt.length <= 300, tooLarge)
+    preview = { id, project, task, name, prompt, state: c.state, body: patchBody(c.patch || '无可显示的镜像补丁'),
       review: result.review, expires: started + 300000 }
     return { open: { view: 'preview', params: { ...params, preview: id } } }
   }

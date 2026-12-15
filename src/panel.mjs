@@ -30,6 +30,7 @@ export function panel(config, peer, body, answer) {
     }
     const result = await dispatch(c, msg => peer(c, msg), { op, ...args })
     if (op === 'diff') {
+      check(!result.changes.some(row => row.patch?.length > 20000), 'preview too large, use CLI')
       const token = randomUUID()
       if (reviews.size >= 256) reviews.delete(reviews.keys().next().value)
       reviews.set(token, { binding, digest: result.review, expires: Date.now() + 300000 })
@@ -51,8 +52,8 @@ export function panel(config, peer, body, answer) {
     try {
       const data = JSON.parse((await body(req, 16384)).toString())
       const output = JSON.stringify(await answer(call, data))
-      if (!res.writableEnded) res.end(Buffer.byteLength(output) > 1 << 20 ?
-        '{"error":"result over 1 MiB, use CLI and check status"}' : output)
+      if (!res.writableEnded) res.end(Buffer.byteLength(output) > 256 * 1024 ?
+        '{"error":"result too large for 256 KiB, use CLI and check status"}' : output)
     } catch {
       if (!res.writableEnded) res.writeHead(400).end('{"error":"invalid or oversized request"}')
     } finally {

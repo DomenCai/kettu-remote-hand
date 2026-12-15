@@ -2,41 +2,11 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
-import net from 'node:net'
 import { randomBytes } from 'node:crypto'
-import { execFileSync, spawn } from 'node:child_process'
-import { once } from 'node:events'
-import { createInterface } from 'node:readline'
-import { fileURLToPath } from 'node:url'
+import { execFileSync } from 'node:child_process'
+import { root, cli, env, git, port, processAt, fixture } from './assistants.mjs'
 
-const root = fileURLToPath(new URL('../', import.meta.url))
-const cli = path.join(root, 'src/cli.mjs')
 const spec = JSON.parse(fs.readFileSync(path.join(root, 'mcp.json'))).mcpServers['remote-hand']
-const env = home => ({ ...process.env, REMOTE_HAND_HOME: home, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' })
-function git(cwd, ...args) {
-  return execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@localhost', ...args],
-    { cwd, env: env(''), encoding: 'utf8' }).trim()
-}
-
-async function port() {
-  const socket = net.createServer().listen(0, '127.0.0.1')
-  await once(socket, 'listening')
-  const n = socket.address().port
-  socket.close()
-  return n
-}
-
-function processAt(t, cwd, home, cmd, args) {
-  const child = spawn(cmd, args, { cwd, env: env(home), stdio: ['pipe', 'pipe', 'inherit'] })
-  t.after(async () => {
-    if (child.exitCode === null && !child.signalCode) {
-      const exit = once(child, 'exit')
-      child.kill()
-      await exit
-    }
-  })
-  return { child, lines: createInterface({ input: child.stdout })[Symbol.asyncIterator]() }
-}
 
 async function start(t, home, config, key) {
   fs.mkdirSync(home, { mode: 0o700 })
@@ -195,57 +165,6 @@ test('real Hand / Brain / stdio MCP', { timeout: 30000 }, async t => {
   }
 })
 
-function cliAt(home, cwd, ...args) {
-  return JSON.parse(execFileSync(process.execPath, [cli, ...args], { cwd, env: env(home), encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'] }))
-}
-
-async function fixture(t, names) {
-  const tmp = fs.realpathSync(fs.mkdtempSync('/tmp/krh-'))
-  const hand = path.join(tmp, 'hand'), brain = path.join(tmp, 'brain')
-  const h = await port(), b = await port(), api = await port()
-  const repo = name => path.join(tmp, name)
-  const main = name => path.join(tmp, 'mirrors', name, 'main')
-  const setup = (home, ...args) => cliAt(home, tmp, ...args)
-  setup(hand, 'init', 'hand', h, b)
-  setup(brain, 'init', 'brain', b, h)
-  for (const name of names) {
-    fs.mkdirSync(repo(name))
-    git(repo(name), 'init', '-b', 'main')
-    fs.writeFileSync(path.join(repo(name), 'a'), name)
-    git(repo(name), 'add', 'a')
-    git(repo(name), 'commit', '-m', 'initial')
-    const { keyFile } = setup(hand, 'bind', name, repo(name))
-    fs.copyFileSync(keyFile, path.join(brain, path.basename(keyFile)))
-    setup(brain, 'bind', name, main(name))
-  }
-  setup(hand, 'allow', names[0], 'pwd', '/bin/pwd')
-  const { apiUrl, tokenFile } = setup(hand, 'panel', api)
-  const token = fs.readFileSync(tokenFile, 'utf8')
-  async function http(data, auth = token) {
-    const res = await fetch(apiUrl + '/v1', { method: 'POST', headers: {
-      'Content-Type': 'application/json', Authorization: 'Bearer ' + auth }, body: JSON.stringify(data) })
-    const output = await res.text()
-    assert.ok(!output.includes(token))
-    const result = JSON.parse(output)
-    if (result.error) throw Error(result.error)
-    return result.value
-  }
-  async function serve(home) {
-    const { child, lines } = processAt(t, tmp, home, process.execPath, [cli, 'serve'])
-    assert.match((await lines.next()).value, /^ready /)
-    return async () => {
-      const exit = once(child, 'exit')
-      child.kill()
-      await exit
-    }
-  }
-  const stopHand = await serve(hand)
-  const stopBrain = await serve(brain)
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
-  return { tmp, hand, brain, repo, main, http, serve, stopHand, stopBrain, setup }
-}
-
 test('shared tunnel, scoped panel review, persistent refresh and isolated snapshots', { timeout: 60000 }, async t => {
   const { hand, brain, repo, main, http, serve, stopHand, stopBrain } = await fixture(t, ['alpha', 'beta'])
   const project = 'alpha'
@@ -296,7 +215,7 @@ test('shared tunnel, scoped panel review, persistent refresh and isolated snapsh
   git(h, 'commit', '--allow-empty', '-m', 'advance HEAD')
   await assert.rejects(apply('a', staleCommit.review), /review/)
   put(b, 'large', 'z'.repeat(1100000))
-  await assert.rejects(diff('large'), /1 MiB/)
+  await assert.rejects(diff('large'), /too large/)
   fs.unlinkSync(path.join(b, 'large'))
   const approved = await diff('a')
   assert.deepEqual((await apply('a', approved.review)).written, ['a'])
@@ -376,7 +295,8 @@ test('4041 files over 51 MiB, batched first sync and content-only increments', {
 test('legacy task baseline and old nonempty main survive upgrade', async t => {
   const tmp = fs.realpathSync(fs.mkdtempSync('/tmp/krh-'))
   const hand = path.join(tmp, 'hand'), brain = path.join(tmp, 'brain')
-  const repo = path.join(tmp, 'repo'), main = path.join(tmp, 'demo/main')
+  const controller = path.join(tmp, 'bot')
+  const repo = path.join(controller, 'tmp/repo'), main = path.join(tmp, 'demo/main')
   const task = '12345678-abcd-1234-9876-0123456789ab'
   const dir = path.join(tmp, 'demo/tasks', task)
   for (const cwd of [repo, main]) {
@@ -391,7 +311,7 @@ test('legacy task baseline and old nonempty main survive upgrade', async t => {
   fs.writeFileSync(path.join(dir, 'a'), 'old unfinished edit')
   const key = randomBytes(32)
   const h = await port(), b = await port()
-  await start(t, hand, { role: 'hand', port: h, peerPort: b, root: repo, project: 'demo' }, key)
+  await start(t, hand, { role: 'hand', port: h, peerPort: b, root: repo, project: 'demo', controller }, key)
   await start(t, brain, { role: 'brain', port: b, peerPort: h, root: main, project: 'demo' }, key)
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
   const rev = 'refs/heads/main@' + git(repo, 'rev-parse', 'HEAD')
@@ -404,9 +324,20 @@ test('legacy task baseline and old nonempty main survive upgrade', async t => {
   assert.match((await call('diff', { paths })).changes[0].patch, /-baseline/)
   const local = await mcp(t, hand, repo)
   await assert.rejects(local('prepare', { mode: 'persistent' }), /not empty/)
-  const newer = await local('prepare')
+  const bot = await mcp(t, hand, controller)
+  const child = await mcp(t, hand, path.dirname(repo))
+  await assert.rejects(child('prepare'), /root/)
+  await assert.rejects(bot('status', { task }), /cwd/)
+  await assert.rejects(bot('apply', { task, paths }), /cwd/)
+  await assert.rejects(bot('run', { task, command: 'pwd' }), /cwd/)
+  const newer = await bot('prepare')
   assert.equal(fs.readFileSync(path.join(newer.path, 'a'), 'utf8'), 'baseline')
   assert.equal(fs.readFileSync(path.join(main, 'unsaved'), 'utf8'), 'keep me')
+  fs.renameSync(path.join(main, 'unsaved'), path.join(tmp, 'preserved'))
+  const persistent = await bot('prepare', { mode: 'persistent' })
+  assert.equal(persistent.path, main)
+  const isolated = await bot('prepare')
+  assert.notEqual(isolated.path, newer.path)
   assert.deepEqual((await call('apply', { paths })).written, paths)
   assert.equal(fs.readFileSync(path.join(repo, 'a'), 'utf8'), 'old unfinished edit')
 })
@@ -454,5 +385,29 @@ test('concurrent opt-in wake, no takeover or replay, partial batches reconcile',
     if (fs.existsSync(lock) && Number(fs.readFileSync(lock, 'utf8')) === pid) process.kill(pid, 'SIGTERM')
     for (let i = 0; i < 100 && fs.existsSync(lock); i++) await new Promise(resolve => setTimeout(resolve, 20))
     assert.equal(fs.existsSync(lock), false)
+  }
+})
+
+test('旧控制目录例外仅适用于同项目严格祖先，配置升级保留限制', async t => {
+  const tmp = fs.realpathSync(fs.mkdtempSync('/tmp/krh-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const home = path.join(tmp, 'hand'), controller = path.join(tmp, 'bot')
+  const root = path.join(controller, 'tmp/demo'), other = path.join(controller, 'other')
+  for (const dir of [home, root, other]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const config = path.join(home, 'config.json')
+  const save = value => fs.writeFileSync(config, JSON.stringify(value), { mode: 0o600 })
+  const edit = (...args) => execFileSync(process.execPath, [cli, ...args], {
+    cwd: tmp, env: env(home), stdio: ['ignore', 'pipe', 'pipe']
+  })
+  const common = { role: 'hand', port: await port(), peerPort: await port() }
+  const project = { project: 'demo', controller, root }
+  fs.writeFileSync(path.join(home, 'pair.key'), randomBytes(32), { mode: 0o600 })
+  save({ ...common, ...project })
+  edit('auto', 'off')
+  edit('auto', 'on')
+  assert.throws(() => edit('bind', 'other', other), /overlapping/)
+  for (const record of [project, { ...project, legacy: true, controller: root }]) {
+    save({ ...common, projects: [record] })
+    assert.throws(() => edit('auto', 'off'), /overlapping/)
   }
 })
