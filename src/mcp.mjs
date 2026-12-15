@@ -26,7 +26,7 @@ const versions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
 async function respond({ method, params }) {
   if (method === 'initialize') return {
     protocolVersion: versions.includes(params?.protocolVersion) ? params.protocolVersion : versions[0],
-    capabilities: { tools: {} }, serverInfo: { name: 'remote-hand', version: '0.1.0' }
+    capabilities: { tools: {} }, serverInfo: { name: 'remote-hand', version: '0.2.0' }
   }
   if (method === 'ping') return {}
   if (method === 'tools/list') return { tools }
