@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import vm from 'node:vm'
 import fs from 'node:fs'
+import { patch } from '../src/files.mjs'
 import { fixture } from './assistants.mjs'
 import { panelFlow } from './panel-flow.mjs'
 
@@ -122,8 +123,8 @@ test('清单、加载即连接、事件和工具并发复用，定时检测断�
   const [result, , panel] = await Promise.all([s.ensure(), s.event(), s.panel(), s.action('refresh')])
   assert.equal(result.state, 'mapped')
   assert.equal(result.assistantChecked, false)
-  assert.match(panel.text, /自动连接已开启.*复用/)
-  assert.match(panel.text, /手动启动助手/)
+  assert.match(panel.text, /隧道 +已连接.*复用/)
+  assert.match(panel.text, /两端启动助手/)
   assert.ok(panel.actions.some(a => a.open?.view === 'hosts'))
   assert.throws(() => s.ensure({ hostId: 'book' }), /不接受参数/)
   assert.equal(s.opens().length, 1)
@@ -267,6 +268,10 @@ test('暂停关闭失败只重试关闭，写入开关失败不谎报持久化',
   s.idle()
   s.storageFailure = true
   assert.match((await s.action('connect')).error, /无法保存开关/)
+  assert.equal((await s.panel()).actions.find(a => a.primary).id, 'close')
+  s.storageFailure = false
+  await s.action('close')
+  assert.equal(s.storage.paused, true)
   assert.equal(s.opens().length, 1)
 })
 
@@ -305,7 +310,7 @@ function configured() {
     const result = { task, rev: 'main@abc', written: [], changes: [ready, conflict] }
     if (op === 'diff') {
       const change = result.changes.find(c => c.name === paths[0])
-      return reply({ ...result, review, changes: [{ ...change, patch: '+hello\n-```\n' }] })
+      return reply({ ...result, review, changes: [{ ...change, patch: patch({ name: change.name, text: '```\n' }, { name: change.name, text: 'hello\n' }) }] })
     }
     if (op === 'apply') result.written = paths
     return reply(result)
@@ -333,7 +338,7 @@ async function prepared(s, mode = 'persistent') {
 
 async function previewFile(s) {
   const { changes } = await prepared(s)
-  const entry = (await s.act(changes, 'diff', '0')).open
+  const entry = (await s.act(changes, 'diff', '1')).open
   const view = await s.data(entry)
   return { entry, action: view.actions[0].id }
 }
@@ -393,13 +398,15 @@ test('只显示授权项目，绑定模式持久化，隐藏和解绑均不触�
   const p = (await s.data(bound)).rows[0].actions[0].open
   assert.ok((await s.data(p)).actions.some(a => a.id === 'prepare.persistent'))
   await s.act(p, 'isolated')
-  assert.ok((await s.act(p, 'prepare.persistent')).error)
+  assert.ok((await s.act(p, 'prepare.persistent')).open)
+  assert.equal((await s.data(p)).actions.find(a => a.primary).id, 'prepare.isolated')
+  assert.equal(s.storage.bindings.items[0].mode, 'isolated')
   await s.act(p, 'unbind')
   assert.equal((await s.data(bound)).rows.length, 0)
   s.list.projects.shift()
   assert.equal((await projectEntry(s)).params.project, 'other')
   assert.ok((await s.act(p, 'isolated')).error)
-  assert.ok(s.requests.every(r => r.op === 'list'))
+  assert.equal(s.requests.filter(r => r.op !== 'list').length, 1)
 })
 
 test('常驻复用、任务路径、安全刷新、冲突只读，ready 仅凭同一单文件预览确认写回一次', async () => {
@@ -413,11 +420,13 @@ test('常驻复用、任务路径、安全刷新、冲突只读，ready 仅凭�
   assert.equal(detail.fields[1].value, '/fake/persistent')
   const changes = (await s.act(task, 'pull')).open
   const rows = (await s.data(changes)).rows
-  assert.equal(rows[1].badges[0].text, 'conflict')
-  const readOnly = (await s.act(changes, 'diff', rows[1].id)).open
-  assert.equal((await s.data(readOnly)).actions.length, 0)
+  assert.equal(rows[0].badges[0].text, '双方冲突')
+  assert.equal(rows[1].badges[0].text, '可写回')
+  const readOnly = (await s.act(changes, 'diff', rows[0].id)).open
+  assert.match((await s.data(readOnly)).subtitle, /人工合并/)
+  assert.deepEqual(Array.from((await s.data(readOnly)).actions, a => a.id), ['status'])
   assert.ok((await s.act(readOnly, 'apply.' + readOnly.params.preview)).error)
-  const file = (await s.act(changes, 'diff', rows[0].id)).open
+  const file = (await s.act(changes, 'diff', rows[1].id)).open
   const view = await s.data(file)
   assert.match(view.body, /^````diff/)
   const confirm = view.actions[0]
@@ -428,7 +437,8 @@ test('常驻复用、任务路径、安全刷新、冲突只读，ready 仅凭�
   assert.ok(!JSON.stringify(s.storage).includes('/fake'))
   assert.ok((await s.act(file, confirm.id)).notice)
   assert.ok((await s.act(file, confirm.id)).error)
-  assert.equal((await s.data(file)).actions.length, 0)
+  assert.deepEqual(Array.from((await s.data(file)).actions, a => a.id), ['status'])
+  assert.ok(!(await s.data(file)).body)
   assert.match((await s.data(changes)).empty.title, /已写回/)
   assert.ok((await s.act(changes, 'diff', '0')).error)
   assert.deepEqual(s.requests, [
@@ -477,7 +487,7 @@ test('预览超时、刷新、暂停、改设置、脚本重载后均拒绝旧�
 test('只接受本次预览视图签发的确认，发送前再次检查有效期', async () => {
   const s = configured()
   const { changes } = await prepared(s)
-  const entry = (await s.act(changes, 'diff', '0')).open
+  const entry = (await s.act(changes, 'diff', '1')).open
   assert.ok((await s.act(entry, 'apply.' + entry.params.preview)).error)
   const old = (await s.data(entry)).actions[0].id
   const action = (await s.data(entry)).actions[0].id
@@ -514,17 +524,21 @@ test('拒绝助手判定过期、超长结果、超时和异常回显，失败�
 })
 
 test('丢失凭证、错文件和过长补丁均无写回入口', async () => {
-  const s = configured()
-  const { changes } = await prepared(s)
+  const valid = patch(null, { name: ready.name, text: 'one\ntwo\n' })
   for (const [change, token] of [
+    [{ ...ready, patch: valid.slice(0, -5) }, review],
+    [{ ...ready, patch: valid.replace('b/' + ready.name, 'b/wrong') }, review],
+    [{ ...ready, patch: valid.slice(0, -1) }, review],
     [{ ...ready, patch: 'a' }, undefined],
     [{ ...ready, name: 'wrong', patch: 'a' }, review],
     [{ ...ready, patch: 'a'.repeat(20000) }, review],
     [{ ...ready, patch: secret }, review],
     [ready, review]
   ]) {
+    const s = configured()
+    const { changes } = await prepared(s)
     s.respond = () => reply({ task: 'main', changes: [change], written: [], review: token })
-    assert.ok((await s.act(changes, 'diff', '0')).error)
+    assert.ok((await s.act(changes, 'diff', '1')).error)
   }
 })
 
@@ -568,6 +582,11 @@ test('面板经真实 HTTP 驱动双端镜像，拒绝过期预览、跨项目�
   await panelFlow(s, pair)
   assert.equal(sent.filter(op => op === 'apply').length, 2)
   const project = await projectEntry(s)
+  const tasks = (await s.data(project)).actions.find(a => a.open?.view === 'tasks').open
+  const rows = (await s.data(tasks)).rows
+  assert.equal(rows[0].title, '常驻镜像')
+  assert.equal((await s.data(rows[0].actions[0].open)).fields[1].value, pair.main('alpha'))
+  assert.match(rows[1].title, /^独立任务 · [0-9a-f]{8}$/)
   loseResponse = true
   const run = () => s.act(project, 'prepare.isolated')
   assert.match((await run()).error, /超时.*结果未知/)
@@ -575,7 +594,48 @@ test('面板经真实 HTTP 驱动双端镜像，拒绝过期预览、跨项目�
   assert.ok((await run()).error)
   await s.event()
   await s.tick(15000)
-  assert.equal(sent.filter(op => op === 'prepare').length, 3)
+  assert.equal(sent.filter(op => op === 'prepare').length, 4)
   assert.equal((await pair.http({ op: 'list' })).projects[0].tasks.length, 3)
   assert.ok(!JSON.stringify([s.storage, s.calls, await s.panel()]).includes(pair.settings.apiToken))
+})
+
+test('首页按电脑和助手状态给出主操作，镜像端明确来源和本机路径', async () => {
+  const s = configured()
+  const primary = panel => {
+    const buttons = panel.actions.filter(a => a.primary)
+    assert.equal(buttons.length, 1)
+    return buttons[0].id
+  }
+  await s.set('host', '')
+  assert.equal(primary(await s.panel()), 'hosts')
+  await s.act(hosts, 'choose', 'mini')
+  assert.match((await s.panel()).text, /Mac mini/)
+  assert.equal(primary(await s.panel()), 'list')
+  s.list.role = 'brain'
+  const { task } = await prepared(s)
+  assert.match((await s.panel()).text, /镜像端（Brain）/)
+  const detail = await s.data(task)
+  assert.equal(detail.fields.find(f => f.label.includes('Hand')).value, 'Mac mini')
+  assert.match(detail.fields[1].label, /本机/)
+  await s.action('close')
+  const paused = await s.panel()
+  assert.match(paused.text, /Mac mini/)
+  assert.equal(primary(paused), 'connect')
+  assert.equal((await s.data(task)).actions[0].open.view, 'tunnels')
+})
+
+test('过期预览隐藏补丁并支持重新检查，历史列表不复用旧状态', async () => {
+  const s = configured()
+  const { entry, action } = await previewFile(s)
+  s.advance(300001)
+  const old = await s.data(entry)
+  assert.ok(!old.body)
+  assert.match(old.subtitle, /过期/)
+  assert.ok((await s.act(entry, action)).error)
+  const result = await s.act(entry, old.actions[0].id)
+  assert.equal(result.open.view, 'changes')
+  assert.ok(!s.requests.some(r => r.op === 'apply'))
+  const stale = await s.data({ view: 'changes', params: entry.params })
+  assert.equal(stale.rows.length, 0)
+  assert.equal(stale.actions[0].id, 'status')
 })

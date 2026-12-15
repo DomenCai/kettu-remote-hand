@@ -39,9 +39,10 @@ export function tasks(c, pending = false) {
     const task = name.slice(0, -5)
     const data = JSON.parse(fs.readFileSync(record(c, task), 'utf8'))
     if (data.project !== c.project || data.root !== c.root || (data.pending && !pending)) continue
-    list.push({ task, mode: data.mode ?? 'isolated', path: data.dir })
+    list.push({ task, mode: data.mode ?? 'isolated', createdAt: data.createdAt,
+      path: c.role === 'hand' ? data.displayPath : data.dir })
   }
-  return list
+  return list.sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))
 }
 
 export function atRoot(root) {

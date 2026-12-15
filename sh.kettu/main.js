@@ -67,6 +67,7 @@ async function reconcile(version, status) {
   const hosts = await kettu.call('remote.hosts.list')
   if (version !== generation) return
   const host = hosts.find(h => h.id === m.hostId && !h.isSelf)
+  status.computer = host?.name?.slice(0, 64)
   if (!host || !host.online) {
     if (active) await kettu.call('remote.forward.close', active.id)
     return ['retry', host ? '对端离线' : '未找到已配对的对端']
@@ -98,6 +99,7 @@ async function pump() {
       try {
         result = await reconcile(version, status)
       } catch (error) {
+        status.failed = true
         result = ['retry', String(error).slice(0, 180)]
       }
       if (version !== generation) continue
@@ -155,13 +157,14 @@ exports.ensure_tunnel = (args = {}) => {
 }
 
 const modes = { persistent: '常驻镜像', isolated: '独立任务' }
+const roles = { hand: '源项目（Hand）', brain: '镜像端（Brain）' }
 const stale = '页面已过期，请返回首页重新读取授权项目'
 const tooLarge = '结果过大，无法完整显示。请在本机用 CLI 核对'
 const expired = '预览已过期或文件已变化，请重新检查差异'
 const unknown = '操作结果未知，请先核对双端任务和实际文件，勿重复操作'
 const denied = '助手拒绝认证，请核对本机面板令牌'
 const button = (id, label, options) => ({ id, label, ...options })
-const link = (view, label, params) => button(view, label, { open: { view, params } })
+const link = (view, label, params, options) => button(view, label, { ...options, open: { view, params } })
 const field = (label, value) => ({ label, value, mono: true })
 const badge = (text, tone = 'neutral') => ({ text, tone })
 const nonce = () => kettu.call('random.bytes', 12)
@@ -189,16 +192,17 @@ function assistantError(reason) {
   if (/too large|over \d+ MiB|larger than|too_large|过大/i.test(reason)) return tooLarge
   if (/timeout|timed out|超时/i.test(reason)) return '助手请求超时'
   if (/stale review|not ready/i.test(reason)) return expired
-  if (/branch drift/.test(reason)) return 'Hand 分支已变化，请核对原分支'
+  if (/branch drift|branch history/.test(reason)) return '源项目分支已变化，请核对原分支'
   if (/project or operation denied|unknown task/.test(reason)) return '请核对项目授权和任务是否仍有效'
   if (/existing main is not empty/.test(reason)) return '常驻目录非空，请保留原内容并检查目录配置'
+  if (/deletion unsupported/.test(reason)) return '有文件被删除、改名或忽略，请先检查差异'
   if (/conflict|unsupported|ignored/.test(reason)) return '存在冲突或不支持的文件，请检查差异'
   return '助手请求失败，请核对双方助手、项目配对及隧道'
 }
 
 // 只由用户操作调用。宿主单次等待 30 秒，network.fetch 最多返回 256 KiB。
 async function request(body, version, started) {
-  const { state, mapping: m } = await check()
+  const { state, mapping: m, computer } = await check()
   const { port, token } = await credentials()
   const tunnels = await kettu.call('remote.forward.list')
   requirePanel(version === generation)
@@ -229,7 +233,7 @@ async function request(body, version, started) {
     if (body.op === 'list') {
       requirePanel(value.version === '0.4.0' && ['brain', 'hand'].includes(value.role) &&
         Array.isArray(value.projects) && value.projects.every(validProject), '请核对本机助手版本和项目配置')
-      return { projects: value.projects, role: value.role, port, mapping: m }
+      return { projects: value.projects, role: value.role, port, mapping: m, computer: computer || m.hostId.slice(0, 8) }
     }
     if (body.op === 'prepare') {
       requirePanel(validTask(value) && value.mode === body.mode && value.path, invalid)
@@ -269,28 +273,44 @@ function relative(name) {
 }
 
 async function home() {
-  const { paused, mapping: m, reason, retryAt, state } = await check()
-  const mode = paused === null ? '状态未知' : paused ? '自动连接已暂停' : '自动连接已开启'
-  const rows = [
-    warning,
-    mode + ' · ' + reason,
-    retryAt && Math.max(1, Math.ceil((retryAt - Date.now()) / 1000)) + ' 秒后重试',
-    m && '隧道  ' + m.localPort + ' → ' + (m.hostId || '未设置') + ':' + m.remotePort
-  ]
-  const actions = [link('hosts', '选择已配对电脑')]
+  const { paused, mapping: m, computer, reason, retryAt, state, failed } = await check()
+  let name = computer
+  if (!name && m?.hostId) {
+    const hosts = await kettu.call('remote.hosts.list').catch(() => [])
+    name = hosts.find(h => h.id === m.hostId && !h.isSelf)?.name?.slice(0, 64)
+  }
+  const selected = name || (m?.hostId ? '电脑 ' + m.hostId.slice(0, 8) : '未选择')
+  const wait = retryAt ? ' · ' + Math.max(1, Math.ceil((retryAt - Date.now()) / 1000)) + ' 秒后重试' : ''
+  const detail = failed ? (preferenceError ? '暂停状态未保存' : '操作失败，请核对权限') : reason
+  const rows = [warning, '对端电脑  ' + selected,
+    '隧道  ' + (paused ? '自动连接已暂停' : state === 'mapped' ? '已连接' : '未连接') +
+      (state === 'paused' ? '' : ' · ' + detail + wait)]
+  const actions = []
+  let configured = false
   try {
-    const { port } = await credentials()
-    rows.push('本机助手  http://127.0.0.1:' + port + ' · ' + assistant)
-    actions.push(button('list', '检查助手与授权项目', { primary: true, disabled: state !== 'mapped' }))
+    await credentials()
+    configured = true
+    rows.push('本机助手  ' + assistant)
   } catch (error) {
     rows.push('本机助手  ' + message(error))
   }
-  rows.push(catalog ? '上次读取 ' + catalog.projects.length + ' 个授权项目，双向可用性以任务操作为准' : '项目  未检查')
-  if (!catalog) rows.push('请在 Kettu 配对电脑，并在两端手动启动助手。')
-  if (warning) actions.push(button('acknowledge', '已核对双端实际结果，清除提示'))
-  actions.push(button('refresh', '刷新主机与隧道'),
-    button('connect', '连接并恢复自动'), button('close', '关闭并暂停自动连接', { destructive: true }))
-  return { text: rows.filter(Boolean).join('\n').slice(0, 500), actions }
+  if (preferenceError) {
+    actions.push(button('close', '重新保存暂停状态', { primary: true, icon: 'lock' }))
+  } else if (paused) {
+    rows.push('恢复前不会自动连接或访问助手。')
+    actions.push(button('connect', '连接并恢复自动', { primary: true, icon: 'play' }))
+  } else if (state === 'mapped' && configured) {
+    rows.push(catalog ? '已授权 ' + catalog.projects.length + ' 个项目，打开时重新读取。' : '先启动两端助手，再读取授权项目。')
+    actions.push(button('list', catalog ? '打开项目' : '检查助手并打开项目', { primary: true, icon: 'folder' }))
+  } else if (state === 'mapped') {
+    rows.push('两端启动助手，在插件设置中填写本机面板地址和令牌。')
+  } else if (state === 'retry') rows.push('请核对电脑在线状态和转发端口。')
+  const choose = !m?.hostId || !name
+  actions.push(link('hosts', choose ? '选择已配对电脑' : '切换电脑', undefined, { icon: 'globe', primary: choose && !actions.length }))
+  if (warning) actions.push(button('acknowledge', '已核对双端结果，清除提示', { icon: 'check' }))
+  actions.push(button('refresh', '刷新连接状态', { icon: 'reload', primary: !actions.some(a => a.primary) }))
+  if (!paused && !preferenceError) actions.push(button('close', '关闭并暂停自动连接', { destructive: true, icon: 'lock' }))
+  return { text: rows.filter(Boolean).join('\n'), actions }
 }
 
 async function computers() {
@@ -298,11 +318,11 @@ async function computers() {
   const { hostId } = await mapping()
   return {
     rows: hosts.filter(h => !h.isSelf).map(h => ({
-      id: h.id, title: h.name || h.id, subtitle: h.id,
+      id: h.id, title: h.name || h.id, subtitle: h.id, icon: 'globe',
       badges: [badge(h.online ? '在线' : '离线', h.online ? 'success' : 'neutral')],
       actions: [button('choose', h.id === hostId ? '已选择' : '选择电脑', {
         disabled: h.id === hostId, destructive: true,
-        confirm: '将受管隧道切换到 ' + h.name + '（' + h.id + '）？请核对配对身份。暂停状态不变。'
+        confirm: '将受管隧道切换到 ' + (h.name || '').slice(0, 100) + '（' + h.id + '）？请核对配对身份。暂停状态不变。'
       })]
     })),
     empty: { title: '没有可选电脑', description: '请先在 Kettu 中配对另一台电脑，再刷新列表。' }
@@ -328,10 +348,10 @@ function projects(params) {
   const items = catalog.projects.filter(p => all || p.mode)
   requirePanel(items.length <= 200, tooLarge)
   return {
-    scope: [catalog.role, all ? '助手授权' : '面板绑定'],
+    scope: [roles[catalog.role], all ? '助手授权' : '面板绑定'],
     rows: items.map(p => ({
-      id: p.project, title: p.project, subtitle: p.root, mono: true,
-      badges: [badge(modes[p.mode] || '未绑定')],
+      id: p.project, title: p.project, subtitle: p.root, mono: true, icon: 'folder',
+      badges: [badge(p.mode ? '默认' + modes[p.mode] : '未绑定', p.mode ? 'info' : 'neutral')],
       actions: [link('project', '管理项目', { list: catalog.id, project: p.project })]
     })),
     empty: { title: all ? '助手没有授权项目' : '还没有绑定项目',
@@ -344,69 +364,130 @@ function projectView(p, params) {
   requirePanel(p.root.length <= 500, tooLarge)
   const actions = []
   if (p.mode) {
-    actions.push(link('tasks', '查看任务与路径', params),
-      button('prepare.' + p.mode, p.mode === 'persistent' ? '创建或复用常驻镜像' : '新建独立任务', {
-        primary: true, destructive: true, confirm: '为 ' + p.project + ' 准备' + modes[p.mode] + '？将从 Hand 读取项目文件。'
+    const other = p.mode === 'persistent' ? 'isolated' : 'persistent'
+    for (const mode of [p.mode, other]) {
+      const stable = mode === 'persistent'
+      const reuse = stable && p.tasks.some(t => t.mode === mode)
+      const title = stable ? (reuse ? '复用常驻镜像' : '准备常驻镜像') : '新建独立任务'
+      actions.push(button('prepare.' + mode, title, {
+        primary: mode === p.mode, icon: stable ? 'folder' : 'branch', destructive: true,
+        confirm: p.project + ' · ' + title + '？' + (reuse ? '复用不会拉取源项目更新。' : '将读取源项目当前文件。')
       }))
+    }
+    actions.push(link('tasks', '查看已有任务（' + p.tasks.length + '）', params, { icon: 'list' }),
+      button(other, '默认使用' + modes[other]), button('unbind', '解除面板绑定'))
+  } else {
+    actions.push(button('persistent', '绑定常驻镜像（推荐）', { primary: true, icon: 'folder' }),
+      button('isolated', '绑定独立任务', { icon: 'branch' }))
   }
-  if (p.mode !== 'persistent') actions.push(button('persistent', '绑定为常驻镜像'))
-  if (p.mode !== 'isolated') actions.push(button('isolated', '绑定为独立任务'))
-  if (p.mode) actions.push(button('unbind', '解除面板绑定'))
   return {
-    title: p.project, subtitle: '绑定只控制面板显示和创建模式，不改变助手授权，也不删除已有任务。',
-    fields: [field('本机根目录', p.root), field('模式', modes[p.mode] || '未绑定'),
-      field('任务数', String(p.tasks.length)), field('双端检查', p.status || '尚未检查，请准备镜像或查看任务差异')],
+    title: p.project, icon: 'folder', badges: [badge(p.mode ? '默认' + modes[p.mode] : '未绑定')],
+    subtitle: '常驻镜像复用固定目录，适合日常接续。独立任务每次从源项目新建，适合委派。两种模式可同时使用。',
+    fields: [field('本机 · ' + roles[catalog.role], p.root), field('对端电脑', catalog.computer || '已配对电脑')],
     actions
   }
 }
+
+const taskName = t => t.mode === 'persistent' ? '常驻镜像' : '独立任务 · ' + t.task.slice(0, 8)
 
 function tasksView(p, params) {
   requirePanel(p.mode)
   requirePanel(p.tasks.length <= 200, tooLarge)
+  const tasks = [...p.tasks].sort((a, b) => Number(b.mode === 'persistent') - Number(a.mode === 'persistent'))
   return {
-    scope: [p.project],
-    rows: p.tasks.map(t => ({
-      id: t.task, title: t.task, subtitle: t.path || '路径请在 Brain 端查看', mono: true,
-      badges: [badge(modes[t.mode])],
+    scope: [p.project, '常驻置顶 · 新任务优先'],
+    rows: tasks.map(t => ({
+      id: t.task, title: taskName(t), icon: t.mode === 'persistent' ? 'folder' : 'branch',
+      subtitle: t.mode === 'persistent' ? '固定目录 · 按需刷新' : '独立工作树 · 查看委派路径',
       actions: [link('task', '查看任务', { ...params, task: t.task })]
     })),
-    empty: { title: '暂无任务', description: '请返回项目页准备镜像，或返回首页重新读取授权项目。' }
+    empty: { title: '暂无任务', description: '请返回项目页准备镜像，或从首页重新读取。' }
   }
 }
 
 function taskView(p, t) {
-  const actions = [button('status', '检查差异与冲突', { primary: true })]
-  if (t.mode === 'persistent') actions.push(button('pull', '刷新常驻镜像', {
-    destructive: true, confirm: '从 Hand 拉取安全变更到 ' + p.project + ' 的常驻镜像？冲突文件不会自动覆盖。'
+  const stable = t.mode === 'persistent'
+  const local = catalog.role === 'brain'
+  const actions = [button('status', '检查差异', { icon: 'list', primary: !stable })]
+  if (stable) actions.unshift(button('pull', '刷新常驻镜像', {
+    primary: true, icon: 'reload', destructive: true, confirm: '从源项目拉取安全变更到 ' + p.project + '？保留镜像编辑和冲突。'
   }))
   requirePanel(!t.path || t.path.length <= 500, tooLarge)
+  requirePanel(!t.path || (t.path.startsWith('/') && !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(t.path)),
+    '路径无法安全显示，请在镜像端核对')
   return {
-    title: modes[t.mode], scope: [p.project],
-    fields: [field('任务', t.task), field('Brain 路径', t.path || '请在 Brain 的任务列表查看')],
-    subtitle: '在 Brain 手动打开任务目录，用本地模式新建普通会话。插件无法代开会话或添加左栏项目。',
+    title: taskName(t), scope: [p.project, roles[catalog.role]], icon: stable ? 'folder' : 'branch',
+    fields: [field('完整任务 ID', t.task), field(local ? '本机镜像路径' : '远端镜像路径（仅供核对）', t.path || '请在镜像端核对路径'),
+      field('源项目（Hand）', local ? catalog.computer : '本机'),
+      field('镜像端（Brain）', local ? '本机' : catalog.computer)],
+    subtitle: stable ? (t.reused ? '已复用，尚未拉取。' : '') +
+      '接续前先刷新。在镜像端按原路径用本地模式开普通会话，无需再建工作树。' :
+      '委派时核对镜像端路径，作为项目目录直接打开，不再创建工作树。',
     actions
   }
 }
 
-function changesView(params) {
-  requirePanel(report && params.report === report.id && params.task === report.task && params.project === report.project)
-  if (report.applied) return {
-    rows: [], empty: { title: '已写回一个文件，请重新检查差异' },
-    actions: [button('status', '重新检查差异')]
+const states = {
+  conflict: ['双方冲突', '两端内容不同，保留双方文件。请人工合并后重新检查。', 'danger'],
+  ready: ['可写回', '仅镜像有改动。确认前请核对完整补丁。', 'success'],
+  'hand-only': ['仅源项目变更', '镜像无改动，不能写回。常驻可刷新，独立任务请新建。', 'info'],
+  same: ['两端一致', '无需写回。常驻可刷新以更新基线。', 'neutral'],
+  ignored: ['已忽略', '源项目忽略此文件，不能写回。', 'warning'],
+  'deletion unsupported': ['删除或改名', '不支持删除或改名，请先核对并恢复缺失文件。', 'warning'],
+  'mode unsupported': ['权限变更', '不支持权限变化，请核对两端的可执行权限。', 'warning']
+}
+const explain = state => Object.hasOwn(states, state) ? states[state] : ['不可写回', '状态未知，请在 CLI 核对。', 'warning']
+const recheck = () => button('status', '重新检查差异', { icon: 'reload' })
+
+function changesView(params, task) {
+  if (!report || params.report !== report.id || params.task !== report.task ||
+    params.project !== report.project || report.obsolete) return {
+    rows: [], empty: { title: report?.id === params.report && report?.applied ? '已写回一个文件，请重新检查差异' : '差异已过期' },
+    actions: [recheck()]
   }
   const { changes, written } = report
-  requirePanel(changes.length <= 200, tooLarge)
+  const page = Number(params.page ?? 0)
+  const count = Math.max(1, Math.ceil(changes.length / 100))
+  requirePanel(Number.isInteger(page) && page >= 0 && page < count)
+  const actions = [recheck()]
+  for (const [offset, label] of [[-1, '上一页'], [1, '下一页']]) {
+    const next = page + offset
+    if (next >= 0 && next < count) actions.push(button('page.' + next, label, {
+      open: { view: 'changes', params: { ...params, page: String(next) } }
+    }))
+  }
   const conflicts = changes.filter(c => c.state === 'conflict').length
   return {
-    scope: [params.project, changes.length + ' 项', conflicts + ' 个冲突', '已写入 ' + written.length + ' 项'],
-    rows: changes.map((c, i) => ({
-      id: String(i), title: c.name.slice(0, 200), subtitle: c.name.slice(200), mono: true,
-      badges: [badge(c.state, c.state === 'ready' ? 'success' : c.state === 'conflict' ? 'danger' : 'warning')],
-      actions: [button('diff', '预览此文件')]
-    })),
-    empty: { title: '没有待处理差异' },
-    actions: [button('status', '重新检查差异')]
+    scope: [params.project, '上次检查 ' + changes.length + ' 项', conflicts + ' 个冲突',
+      count > 1 ? '第 ' + (page + 1) + '/' + count + ' 页' : '已拉取 ' + written.length + ' 项'],
+    rows: changes.slice(page * 100, (page + 1) * 100).map((c, i) => {
+      const [label, , tone] = explain(c.state)
+      return {
+        id: String(page * 100 + i), title: c.name.slice(0, 200), subtitle: c.name.slice(200), mono: true,
+        icon: c.state === 'conflict' ? 'alert' : 'file', badges: [badge(label, tone)],
+        actions: [button('diff', c.state === 'ready' ? '预览写回' : '查看原因与差异')]
+      }
+    }),
+    empty: { title: '没有待处理差异', description: task.mode === 'persistent' ? '可在镜像端的原路径继续工作。' : '可在独立任务目录继续工作。' },
+    actions
   }
+}
+
+// 引擎只生成单段全文件补丁。核对目标、行数和结尾，拒绝错文件或不完整的正文。
+function completePatch(name, patch) {
+  if (!patch.endsWith('\n') || /[\x00\u202a-\u202e\u2066-\u2069]|\r(?!\n)/.test(patch)) return false
+  const [from, to, header, ...lines] = patch.slice(0, -1).split('\n')
+  if ((from !== '--- a/' + name && from !== '--- /dev/null') || to !== '+++ b/' + name) return false
+  const match = /^@@ -(0,0|1,[1-9]\d*) \+(0,0|1,[1-9]\d*) @@$/.exec(header)
+  if (!match) return false
+  let pos = 0
+  for (const [sign, range] of [['-', match[1]], ['+', match[2]]]) {
+    const n = Number(range.slice(2))
+    if (sign === '-' && from === '--- /dev/null' && n) return false
+    for (let i = 0; i < n; i++) if (lines[pos++]?.[0] !== sign) return false
+    if (n && lines[pos] === '\\ No newline at end of file') pos++
+  }
+  return pos === lines.length
 }
 
 function patchBody(patch) {
@@ -420,19 +501,23 @@ function patchBody(patch) {
 
 async function previewView(params) {
   const file = preview
-  requirePanel(file && file.id === params.preview && file.project === params.project &&
-    file.task === params.task && Date.now() < file.expires, expired)
-  const { name, body, state, consumed } = file
-  const ready = state === 'ready' && !consumed
-  if (ready) file.confirm = 'apply.' + await nonce()
+  if (!file || file.id !== params.preview || file.project !== params.project ||
+    file.task !== params.task || Date.now() >= file.expires || file.consumed) {
+    const subtitle = file && file.id === params.preview && file.consumed ? file.consumed : expired
+    return { title: '单文件预览', subtitle, actions: [recheck()] }
+  }
+  const { name, body, state } = file
+  const [label, subtitle, tone] = explain(state)
+  const actions = [recheck()]
+  if (state === 'ready') {
+    file.confirm = 'apply.' + await nonce()
+    actions.unshift(button(file.confirm, '确认写回源项目', {
+      destructive: true, primary: true, icon: 'check', confirm: file.prompt
+    }))
+  }
   return {
-    title: '单文件预览', scope: [params.project, state],
-    subtitle: consumed || (ready ? '仅写回此文件，助手将再次核对双方内容。' : '当前状态不可写回。'),
-    fields: [field('任务', params.task), field('相对路径', name)],
-    body,
-    actions: ready ? [button(file.confirm, '确认写回 Hand', {
-      destructive: true, confirm: file.prompt
-    })] : []
+    title: '单文件预览', scope: [params.project], badges: [badge(label, tone)], subtitle, icon: 'file',
+    fields: [field('任务', params.task), field('相对路径', name)], body, actions
   }
 }
 
@@ -446,11 +531,15 @@ kettu.on('view.data', async ({ view, params = {} }) => {
     if (view === 'tasks') return tasksView(p, params)
     const t = taskFor(p, params)
     if (view === 'task') return taskView(p, t)
-    if (view === 'changes') return changesView(params)
+    if (view === 'changes') return changesView(params, t)
     if (view === 'preview') return await previewView(params)
     throw new PanelError('未知视图')
   } catch (error) {
-    throw Error(message(error))
+    if (!(error instanceof PanelError) || error.message !== stale) throw Error(message(error))
+    const actions = [link('tunnels', '返回远程助手', undefined, { icon: 'reload' })]
+    return ['projects', 'tasks', 'changes'].includes(view)
+      ? { rows: [], empty: { title: stale }, actions }
+      : { title: '页面已过期', subtitle: stale, actions }
   }
 })
 
@@ -464,7 +553,7 @@ async function readProjects(send) {
     p.mode = bindings.find(b => b.project === p.project)?.mode
   }
   catalog = { ...data, id: await nonce(), scope }
-  assistant = '已连接 · ' + data.role
+  assistant = '上次检查成功 · ' + roles[data.role]
   return { open: { view: 'projects', params: {
     list: catalog.id, show: data.projects.some(p => p.mode) ? 'bound' : 'all'
   } } }
@@ -484,17 +573,7 @@ async function bind(p, action) {
 async function operate({ view, action, row, params = {} }) {
   const version = generation
   const started = Date.now()
-  async function send(body) {
-    const item = catalog?.projects.find(p => p.project === body.project)
-    try {
-      const result = await request(body, version, started)
-      if (item) item.status = '上次操作成功'
-      return result
-    } catch (error) {
-      if (item) item.status = message(error)
-      throw error
-    }
-  }
+  const send = body => request(body, version, started)
   if (view === 'tunnels' && action === 'acknowledge') {
     warning = ''
     return { notice: '已清除提示' }
@@ -522,37 +601,44 @@ async function operate({ view, action, row, params = {} }) {
   const project = p.project
   if (view === 'project') {
     if (['persistent', 'isolated', 'unbind'].includes(action)) return bind(p, action)
-    requirePanel(p.mode && action === 'prepare.' + p.mode)
+    const mode = action === 'prepare.persistent' ? 'persistent' : action === 'prepare.isolated' ? 'isolated' : null
+    requirePanel(p.mode && mode)
     report = preview = null
-    const { task, mode, path } = await send({ op: 'prepare', project, mode: p.mode })
-    p.tasks = [{ task, mode, path }, ...p.tasks.filter(t => t.task !== task)]
+    const { task, path, reused } = await send({ op: 'prepare', project, mode })
+    p.tasks = [{ task, mode, path, reused }, ...p.tasks.filter(t => t.task !== task)]
     return { open: { view: 'task', params: { ...params, task } } }
   }
   const t = taskFor(p, params)
   const task = t.task
-  if (view === 'changes') requirePanel(report && params.report === report.id)
-  if ((view === 'task' || view === 'changes') && (action === 'status' ||
+  if (['task', 'changes', 'preview'].includes(view) && (action === 'status' ||
       (view === 'task' && action === 'pull' && t.mode === 'persistent'))) {
     report = preview = null
     const id = await nonce()
     const result = await send({ op: action === 'pull' ? 'refresh' : 'status', project, task })
+    if (action === 'pull') t.reused = false
+    result.changes.sort((a, b) => Number(b.state === 'conflict') - Number(a.state === 'conflict'))
     report = { ...result, id, project }
-    return { open: { view: 'changes', params: { ...params, report: id } } }
+    return { open: { view: 'changes', params: { list: params.list, project, task, report: id } } }
   }
   if (view === 'changes' && action === 'diff') {
-    requirePanel(!report.applied && report.task === task && report.project === project && /^\d+$/.test(row))
-    const name = report.changes[Number(row)]?.name
-    requirePanel(name)
+    requirePanel(report && params.report === report.id && !report.obsolete && report.task === task && report.project === project && /^\d+$/.test(row))
+    const change = report.changes[Number(row)]
+    requirePanel(change)
+    const { name } = change
     preview = null
     const id = await nonce()
     const result = await send({ op: 'diff', project, task, paths: [name] })
     const c = result.changes[0]
-    requirePanel(result.changes.length === 1 && c.name === name, expired)
-    requirePanel(c.state !== 'ready' || (typeof result.review === 'string' && result.review &&
-      typeof c.patch === 'string' && c.patch.trim()), '缺少完整预览，禁止写回')
-    const prompt = '将预览的单个文件写回 Hand 真实工作区？\n' + project + '\n' + name
+    if (result.changes.length !== 1 || c.name !== name || c.state !== change.state) {
+      report.obsolete = true
+      throw new PanelError(expired)
+    }
+    const body = patchBody(c.patch || '无可显示的镜像补丁')
+    requirePanel(c.state !== 'ready' || (typeof result.review === 'string' && result.review.trim() &&
+      typeof c.patch === 'string' && completePatch(name, c.patch)), '补丁不完整或路径不符，禁止写回。请用 CLI 核对')
+    const prompt = '将预览的文件写回源项目（Hand）？\n' + project + '\n' + name
     requirePanel(c.state !== 'ready' || prompt.length <= 300, tooLarge)
-    preview = { id, project, task, name, prompt, state: c.state, body: patchBody(c.patch || '无可显示的镜像补丁'),
+    preview = { id, project, task, name, prompt, state: c.state, body,
       review: result.review, expires: started + 300000 }
     return { open: { view: 'preview', params: { ...params, preview: id } } }
   }
@@ -560,10 +646,11 @@ async function operate({ view, action, row, params = {} }) {
     requirePanel(preview.id === params.preview && preview.project === project && preview.task === task &&
       preview.state === 'ready' && !preview.consumed && preview.review && Date.now() < preview.expires, expired)
     const { name, review } = preview
-    preview.consumed = '凭证已使用，请返回任务重新检查差异。'
+    report.obsolete = true
+    preview.consumed = '本次确认已失效，请重新检查差异。'
     preview.review = null
     await send({ op: 'apply', project, task, paths: [name], review })
-    preview.consumed = '已写回 Hand，请返回任务重新检查差异。'
+    preview.consumed = '已写回源项目，请重新检查差异。'
     report.applied = true
     return { notice: '已写回 ' + name }
   }

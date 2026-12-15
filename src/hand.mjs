@@ -100,7 +100,16 @@ export function hand(c, request) {
     return {}
   }
   if (op === 'activate') {
-    if (data.pending) save(c, task, { ...data, pending: false })
+    // 对端路径只用于展示，绝不作为 Hand 的目录参数。
+    if (!data.pending && data.displayPath) return {}
+    const { displayPath } = request
+    if (typeof displayPath === 'string' && displayPath.length <= 500 && displayPath.startsWith('/') &&
+      !/[\x00-\x1f\x7f\\\u202a-\u202e\u2066-\u2069]/.test(displayPath) &&
+      displayPath.slice(1).split('/').every(p => p && p !== '.' && p !== '..')) {
+      data.displayPath = displayPath
+    }
+    if (data.pending) data.createdAt = Date.now()
+    save(c, task, { ...data, pending: false })
     return {}
   }
   if (op === 'run') return run(c.root, c.commands ?? {}, request.command)

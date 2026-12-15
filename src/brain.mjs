@@ -80,9 +80,9 @@ async function install(c, peer, task, data) {
     git(dir, ['commit', '--allow-empty', '-m', marker])
   }
   const head = persistent ? revision(dir) : git(dir, ['rev-parse', 'HEAD']).trim()
-  const done = { dir, mode, head }
+  const done = { dir, mode, head, createdAt: Date.now() }
   mirror(c, task, done)
-  await peer({ op: 'activate', task })
+  await peer({ op: 'activate', task, displayPath: dir })
   save(c, task, done)
   return { project: c.project, task, mode, path: dir, main: c.root, rev, count: files.length, skipped }
 }
@@ -101,7 +101,8 @@ async function prepare(c, peer, mode) {
     if (data.pending) return install(c, peer, existing, data)
     mirror(c, existing, data)
     const { rev } = await peer({ op: 'inspect', action: 'status', task: existing, files: mirrorFiles(data.dir) })
-    return { project: c.project, task: existing, mode, path: data.dir, main: c.root, rev }
+    if (!data.createdAt) await peer({ op: 'activate', task: existing, displayPath: data.dir })
+    return { project: c.project, task: existing, mode, path: data.dir, main: c.root, rev, reused: true }
   }
   atRoot(c.root)
   const start = persistent && vacant(c)

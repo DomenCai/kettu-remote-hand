@@ -258,6 +258,9 @@ test('shared tunnel, scoped panel review, persistent refresh and isolated snapsh
   await stopBrain()
   await serve(hand)
   await serve(brain)
+  const restored = (await list()).projects[0].tasks
+  assert.equal(restored.find(t => t.task === task).path, b)
+  assert.equal(restored.find(t => t.task === isolated.task).path, isolated.path)
   assert.equal((await call('prepare', { mode: 'persistent' })).task, task)
   assert.equal((await p('status')).changes.find(r => r.name === 'a').state, 'conflict')
   assert.match((await diff('a')).changes[0].patch, /-local commit/)
