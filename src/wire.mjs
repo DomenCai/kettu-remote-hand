@@ -1,20 +1,24 @@
 import http from 'node:http'
+import fs from 'node:fs'
 import path from 'node:path'
-import os from 'node:os'
+import { spawn } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+import { setTimeout as delay } from 'node:timers/promises'
+import { config, home, socketPath } from './config.mjs'
+import { panel, version } from './panel.mjs'
+import { local, remote, resolveLocal } from './project.mjs'
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'
-import { check } from './files.mjs'
+import { check, hash } from './files.mjs'
 
-export const home = process.env.REMOTE_HAND_HOME || path.join(os.homedir(), '.kettu-remote-hand')
-export const socketPath = path.join(home, 'control.sock')
 const host = '127.0.0.1'
 const limit = 32 << 20
 
-async function body(stream) {
+async function body(stream, max = limit) {
   const parts = []
   let size = 0
   for await (const part of stream) {
     size += part.length
-    check(size <= limit, 'message too large')
+    check(size <= max, 'message too large')
     parts.push(part)
   }
   return Buffer.concat(parts)
@@ -22,13 +26,14 @@ async function body(stream) {
 
 function post(target, data) {
   return new Promise((resolve, reject) => {
-    const req = http.request({ ...target, method: 'POST', agent: false, signal: AbortSignal.timeout(45000) }, res => {
+    const req = http.request({ ...target, method: 'POST', agent: false, signal: AbortSignal.timeout(120000) }, res => {
       if (res.statusCode !== 200) {
         res.resume()
         reject(Error('peer rejected request, check pairing, project and clock'))
       } else body(res).then(resolve, reject)
     })
-    req.on('error', reject)
+    req.on('error', e => reject(Error(e.name === 'AbortError' ? 'timeout, check status before retrying' :
+      'connection failed (' + e.code + '), verify assistant and tunnel before retrying')))
     req.end(data)
   })
 }
@@ -37,7 +42,9 @@ function seal(key, context, value) {
   const iv = randomBytes(12)
   const cipher = createCipheriv('aes-256-gcm', key, iv)
   cipher.setAAD(Buffer.from(context))
-  const data = cipher.update(JSON.stringify(value))
+  const json = JSON.stringify(value)
+  check(Buffer.byteLength(json) < limit - 128, 'message too large, split paths')
+  const data = cipher.update(json)
   return Buffer.concat([iv, data, cipher.final(), cipher.getAuthTag()])
 }
 
@@ -51,22 +58,19 @@ function open(key, context, bytes) {
 
 async function answer(fn, msg) {
   try {
-    return { value: await fn(msg) }
+    const value = await fn(msg)
+    check(Buffer.byteLength(JSON.stringify(value)) < limit - 256, 'result too large, split paths')
+    return { value }
   } catch (e) {
     // Git 错误可能含有用户目录和命令行，避免原样转发。
-    return { error: e.code ? 'operation failed: ' + e.code : e.status ? 'git failed' : e.message }
+    return { error: e instanceof SyntaxError ? 'invalid JSON' : e.code ? 'operation failed: ' + e.code :
+      e.status ? 'git failed' : e.message }
   }
 }
 
 function result(response) {
   if (response.error) throw Error(response.error)
   return response.value
-}
-
-export async function invoke(op, args) {
-  const data = JSON.stringify({ op, args, cwd: process.cwd() })
-  const bytes = await post({ socketPath }, data)
-  return result(JSON.parse(bytes.toString()))
 }
 
 function server(handle) {
@@ -78,44 +82,101 @@ function server(handle) {
       res.writeHead(403).end()
     }
   })
-  service.requestTimeout = 45000
+  service.requestTimeout = 120000
   return service
 }
 
 // 隧道端口可以被其他进程占用。请求和响应都要认证，响应还绑定本次请求。
-export function transport(c, key) {
-  const incoming = c.project + '/' + c.role
-  const outgoing = c.project + (c.role === 'hand' ? '/brain' : '/hand')
+export function listen(config) {
   const seen = new Map()
   const started = Date.now()
-  const window = 60000
-  function replyId(id, bytes) {
-    return id + '/' + bytes.subarray(0, 12).toString('hex')
+  const routing = new Map(config.projects.map(c => [hash(c.key), c]))
+  const context = (c, role) => version + '/' + c.project + '/' + role
+  const reply = (id, bytes) => id + '/' + bytes.subarray(0, 12).toString('hex')
+  async function peer(c, msg) {
+    const id = context(c, c.role === 'hand' ? 'brain' : 'hand')
+    const data = seal(c.key, id, { time: Date.now(), msg })
+    const response = await post({ host, port: config.peerPort }, Buffer.concat([Buffer.from(hash(c.key), 'hex'), data]))
+    return result(open(c.key, reply(id, data), response))
   }
-  return {
-    async peer(msg) {
-      const data = seal(key, outgoing, { time: Date.now(), msg })
-      const response = await post({ host, port: c.peerPort }, data)
-      return result(open(key, replyId(outgoing, data), response))
-    },
-    listen(local, remote) {
-      const control = server(async data => JSON.stringify(await answer(local, JSON.parse(data))))
-      const tunnel = server(async data => {
-        const { time, msg } = open(key, incoming, data)
-        const now = Date.now()
-        const id = replyId(incoming, data)
-        check(Number.isSafeInteger(time) && time >= started && Math.abs(now - time) <= window && !seen.has(id))
-        for (const [nonce, expires] of seen) if (expires < now) seen.delete(nonce)
-        seen.set(id, time + window)
-        return seal(key, id, await answer(remote, msg))
-      })
-      tunnel.listen(c.port, host, () => {
-        control.listen(socketPath, () => console.log('ready ' + c.role + ' ' + c.port))
-      })
-      for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => {
-        control.close()
-        tunnel.close()
-      })
+  const tunnel = server(async bytes => {
+    const c = routing.get(bytes.subarray(0, 32).toString('hex'))
+    check(c)
+    const data = bytes.subarray(32)
+    const incoming = context(c, c.role)
+    const { time, msg } = open(c.key, incoming, data)
+    const now = Date.now()
+    const id = reply(incoming, data)
+    check(Number.isSafeInteger(time) && time >= started && Math.abs(now - time) <= 60000 && !seen.has(id))
+    for (const [nonce, expires] of seen) if (expires < now) seen.delete(nonce)
+    seen.set(id, time + 60000)
+    return seal(c.key, id, await answer(request => remote(c, m => peer(c, m), request), msg))
+  })
+  const instance = randomBytes(16).toString('hex')
+  const control = server(async data => JSON.stringify(await answer(msg => {
+    check(msg.version === version && msg.fingerprint === config.fingerprint, 'assistant or config changed, restart manually')
+    if (msg.op === 'hello') return instance
+    check(msg.instance === instance, 'assistant changed, check status')
+    return local(config, peer, msg)
+  }, JSON.parse(data))))
+  const services = [control, tunnel]
+  function ready() {
+    control.listen(socketPath, () => console.log('ready ' + config.role + ' ' + config.port))
+  }
+  tunnel.listen(config.port, host, () => {
+    if (!config.apiPort) return ready()
+    const api = panel(config, peer, body, answer)
+    services.push(api)
+    api.listen(config.apiPort, host, ready)
+  })
+  for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => {
+    for (const service of services) service.close()
+  })
+}
+
+// 只等待启动就绪，业务请求始终只发一次。残留 socket 和锁交给用户核实。
+async function wake() {
+  const lock = path.join(home, 'starting')
+  let owner = false
+  try {
+    try {
+      fs.mkdirSync(lock, { mode: 0o700 })
+      owner = true
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e
     }
+    let child
+    if (owner && !fs.existsSync(socketPath) && !fs.existsSync(path.join(home, 'serving'))) {
+      child = spawn(process.execPath, [fileURLToPath(new URL('./cli.mjs', import.meta.url)), 'serve'], {
+        cwd: home, stdio: 'ignore', detached: true
+      })
+      child.unref()
+    }
+    for (let i = 0; i < 200; i++) {
+      if (fs.existsSync(socketPath)) return
+      check(child?.exitCode == null, 'assistant startup failed, check manual serve')
+      await delay(50)
+    }
+    throw Error('assistant not ready, check local locks and manual serve')
+  } finally {
+    if (owner) fs.rmdirSync(lock)
   }
+}
+
+export async function invoke(op, args) {
+  const c = config()
+  const { autoStart, fingerprint } = c
+  const request = { version, fingerprint, op, args, cwd: process.cwd() }
+  if (!fs.existsSync(socketPath)) {
+    check(autoStart, 'start local assistant with serve or enable auto')
+    resolveLocal(c, request)
+    await wake()
+  }
+  check(fs.lstatSync(socketPath).isSocket(), 'invalid control socket')
+  // 先用无副作用的握手识别旧版、错误配置及实例切换。
+  const hello = await post({ socketPath }, JSON.stringify({ op: 'hello', version, fingerprint }))
+  const instance = result(JSON.parse(hello.toString()))
+  check(typeof instance === 'string', 'incompatible assistant, check manual serve')
+  const bytes = await post({ socketPath }, JSON.stringify({ ...request, instance }))
+  return result(JSON.parse(bytes.toString()))
 }

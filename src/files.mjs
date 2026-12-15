@@ -1,20 +1,27 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { execFileSync, spawnSync } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { spawnSync } from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
 import { isUtf8 } from 'node:buffer'
 
 export function check(ok, message = 'invalid request') {
   if (!ok) throw new Error(message)
 }
 
-const maxFile = 128 * 1024
-const maxTotal = 2 * 1024 * 1024
+const maxFile = 4 << 20
+const maxTotal = 128 << 20
+const maxCount = 12000
+export const batchSize = 4 << 20
+export const hash = text => createHash('sha256').update(text).digest('hex')
+export const index = files => new Map(files.map(f => [f.name, f]))
+export const describe = ({ name, text, mode }) => ({ name, mode, hash: hash(text), size: Buffer.byteLength(text) })
+export const equal = (a, b) => a?.hash === b?.hash && a?.mode === b?.mode && a?.size === b?.size
+
 const excluded = /^(?:\.git.*|\.env.*|\.ssh|\.aws|\.gnupg|\.kube|\.docker|\.config|\.netrc|\.npmrc|\.yarnrc.*|\.pypirc|\.kettu.*|\.claude|\.codex|\.vscode|\.idea|node_modules|vendor|dist|build|target|coverage|\.venv|venv|__pycache__|\.next|\.cache|\.DS_Store|id_(rsa|ed25519|ecdsa|dsa).*|.*(?:secret|credential|password|token|private[-_]?key).*|.*\.(?:pem|key|p12|pfx|jks|keystore|kdbx|der|crt|mobileprovision|local))$/i
 
 export function allowed(name) {
-  return typeof name === 'string' && name.length <= 500 && name.split('/').every(part =>
-    part && !/[\x00-\x1f\x7f\\:]|[. ]$/u.test(part) && !excluded.test(part.normalize('NFKC')))
+  return typeof name === 'string' && name.length <= 500 && Buffer.from(name).toString() === name && name.split('/').every(part =>
+    part && part.trim() === part && !/[\x00-\x1f\x7f\\:]|[. ]$/u.test(part) && !excluded.test(part.normalize('NFKC')))
 }
 
 function validText(text) {
@@ -25,16 +32,27 @@ function validText(text) {
 
 export function validate(files) {
   let size = 0
-  const seen = new Set()
-  check(Array.isArray(files) && files.length <= 2000, 'too many files')
-  for (const { name, text, mode } of files) {
-    check(allowed(name) && validText(text) && [0o644, 0o755].includes(mode), 'unsupported file')
-    const key = name.normalize('NFC').toLowerCase()
-    check(!seen.has(key), 'duplicate path')
-    seen.add(key)
-    size += Buffer.byteLength(text)
-    check(size <= maxTotal, 'snapshot over 2 MiB')
+  const seen = new Map()
+  check(Array.isArray(files) && files.length <= maxCount, 'too many files')
+  for (const f of files) {
+    check(allowed(f.name) && [0o644, 0o755].includes(f.mode) && typeof f.hash === 'string' &&
+      /^[a-f0-9]{64}$/.test(f.hash) && Number.isInteger(f.size) && f.size >= 0 && f.size <= maxFile, 'unsupported file')
+    let prefix = ''
+    for (const part of f.name.split('/')) {
+      prefix += '/' + part
+      const key = prefix.normalize('NFC').toLowerCase()
+      const leaf = prefix === '/' + f.name
+      check(!seen.has(key) || (!leaf && seen.get(key) === prefix), 'ambiguous or duplicate path')
+      seen.set(key, leaf ? null : prefix)
+    }
+    size += f.size
+    check(size <= maxTotal, 'snapshot over 128 MiB')
   }
+}
+
+export function verify(file, text) {
+  check(validText(text) && equal(describe({ ...file, text }), file), 'content changed, check status')
+  return { name: file.name, mode: file.mode, text }
 }
 
 // 每层都检查，路径缺失和无法观测必须区分。
@@ -64,18 +82,26 @@ export function read(root, name) {
 }
 
 export function git(root, args, input) {
-  return execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
+  const result = spawnSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
     '-c', 'core.autocrlf=false', ...args], {
     cwd: root, input, encoding: 'utf8', maxBuffer: 8 << 20, stdio: ['pipe', 'pipe', 'pipe'],
     env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
       GIT_OPTIONAL_LOCKS: '0', GIT_AUTHOR_NAME: 'Remote Hand', GIT_AUTHOR_EMAIL: 'snapshot@localhost',
       GIT_COMMITTER_NAME: 'Remote Hand', GIT_COMMITTER_EMAIL: 'snapshot@localhost' }
   })
+  check(!result.error && result.signal === null, 'git failed or output too large')
+  if (args[0] === 'ls-files' || args[0] === 'check-ignore') {
+    check(!result.stderr, 'git failed, unreliable observation')
+  }
+  if (result.status) throw Object.assign(Error('git failed'), { status: result.status })
+  return result.stdout
 }
 
 export function revision(root) {
   check(git(root, ['rev-parse', '--show-toplevel']).trimEnd() === root, 'expected Git root')
-  return git(root, ['symbolic-ref', 'HEAD']).trim() + '@' + git(root, ['rev-parse', '--verify', 'HEAD']).trim()
+  const branch = git(root, ['rev-parse', '--symbolic-full-name', 'HEAD']).trim()
+  check(branch.startsWith('refs/heads/'), 'branch drift or detached HEAD')
+  return branch + '@' + git(root, ['rev-parse', '--verify', 'HEAD']).trim()
 }
 
 export function ignored(root, names) {
@@ -88,37 +114,52 @@ export function ignored(root, names) {
   }
 }
 
+function collector() {
+  const files = []
+  let size = 0
+  return {
+    add(entry) {
+      const file = describe(entry)
+      size += file.size
+      check(files.length < maxCount && size <= maxTotal, 'snapshot exceeds 12000 files or 128 MiB')
+      files.push(file)
+    },
+    finish() {
+      validate(files)
+      return files
+    }
+  }
+}
+
 export function snapshot(root) {
   const rev = revision(root)
-  const names = [...new Set(git(root, ['ls-files', '-z', '--cached', '--others', '--exclude-standard'])
-    .split('\0').filter(allowed))]
+  check(!git(root, ['ls-files', '-u', '-z']), 'unmerged index')
+  const raw = git(root, ['ls-files', '-z', '--cached', '--others', '--exclude-standard'])
+  check(!raw.includes('\ufffd'), 'unreliable path encoding')
+  const names = [...new Set(raw.split('\0').filter(allowed))]
   const skip = ignored(root, names)
-  const files = []
-  let skipped = 0, size = 0
+  const result = collector()
+  let skipped = 0
   for (const name of names) {
     if (skip.has(name)) continue
     try {
-      const entry = read(root, name)
-      if (entry) {
-        files.push(entry)
-        size += Buffer.byteLength(entry.text)
-      }
+      const file = read(root, name)
+      if (file) result.add(file)
+      else skipped++
     } catch (e) {
       if (e.code || !/^(unsupported file|binary or sensitive file|unsafe parent)/.test(e.message)) throw e
       skipped++
     }
-    check(files.length <= 2000 && size <= maxTotal, 'snapshot exceeds 2000 files or 2 MiB')
   }
-  validate(files)
   check(revision(root) === rev, 'branch drift')
-  return { rev, files, skipped }
+  return { rev, files: result.finish(), skipped }
 }
 
 export function mirrorFiles(root) {
-  const files = []
-  let size = 0
+  const result = collector()
   function walk(dir) {
     for (const item of fs.readdirSync(path.join(root, dir), { withFileTypes: true })) {
+      check(!item.name.includes('\ufffd'), 'unreliable path encoding')
       const name = dir ? dir + '/' + item.name : item.name
       if (!allowed(name)) continue
       if (item.isDirectory()) {
@@ -127,24 +168,27 @@ export function mirrorFiles(root) {
       } else {
         const entry = read(root, name)
         check(entry, 'file disappeared')
-        files.push(entry)
-        size += Buffer.byteLength(entry.text)
-        check(files.length <= 2000 && size <= maxTotal, 'snapshot exceeds 2000 files or 2 MiB')
+        result.add(entry)
       }
     }
   }
   walk('')
-  validate(files)
-  return files
+  return result.finish()
 }
 
 // 不对真实仓库执行 add、checkout 或更新索引的 diff。
 export function patch(before, after) {
   const name = after?.name ?? before.name
-  const lines = (text, prefix) => text.match(/[^\n]*\n|[^\n]+$/g)?.map(line =>
-    prefix + line + (line.endsWith('\n') ? '' : '\n\\ No newline at end of file\n')).join('') ?? ''
-  const count = text => text.split('\n').length - Number(text.endsWith('\n'))
-  const range = text => count(text) ? '1,' + count(text) : '0,0'
+  function lines(text, prefix) {
+    if (!text) return ''
+    const out = prefix + text.replaceAll('\n', '\n' + prefix)
+    return text.endsWith('\n') ? out.slice(0, -1) : out + '\n\\ No newline at end of file\n'
+  }
+  function range(text) {
+    if (!text) return '0,0'
+    const count = text.length - text.replaceAll('\n', '').length + Number(!text.endsWith('\n'))
+    return '1,' + count
+  }
   const a = before?.text ?? '', b = after?.text ?? ''
   return '--- ' + (before ? 'a/' + name : '/dev/null') + '\n+++ ' +
     (after ? 'b/' + name : '/dev/null') + '\n@@ -' + range(a) + ' +' + range(b) + ' @@\n' +
@@ -152,7 +196,10 @@ export function patch(before, after) {
 }
 
 export function write(root, entry, previous) {
+  const current = read(root, entry.name)
+  check(equal(current && describe(current), previous), 'conflict during write')
   const parent = path.dirname(path.join(root, entry.name))
+  if (!current) fs.mkdirSync(parent, { recursive: true })
   const target = path.basename(entry.name)
   const temp = '.kettu-' + randomUUID()
   // 同步区内用当前目录固定父目录，避免上层目录被换成链接后仍沿原路径写入。
@@ -160,12 +207,12 @@ export function write(root, entry, previous) {
   process.chdir(parent)
   try {
     check(process.cwd() === parent, 'unsafe parent')
-    const mode = previous ? fs.lstatSync(target).mode & 0o777 : 0o644
+    const mode = previous ? fs.lstatSync(target).mode & 0o777 : entry.mode
     fs.writeFileSync(temp, entry.text, { flag: 'wx', mode: 0o600 })
     try {
       fs.chmodSync(temp, mode)
       if (previous) {
-        check(equal(read('.', target), previous), 'conflict during write')
+        check(equal(describe(read('.', target)), previous), 'conflict during write')
         fs.renameSync(temp, target)
       } else {
         fs.linkSync(temp, target)
@@ -176,10 +223,6 @@ export function write(root, entry, previous) {
   } finally {
     process.chdir(cwd)
   }
-}
-
-export function equal(a, b) {
-  return a?.text === b?.text && a?.mode === b?.mode
 }
 
 export function run(root, commands, name) {
