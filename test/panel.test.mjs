@@ -11,7 +11,7 @@ const mapping = { hostId: 'mini', localPort: 43802, remotePort: 43801 }
 const unrelated = { ...mapping, id: 'other', localHost: '127.0.0.1', localPort: 44000 }
 
 function sandbox() {
-  const settings = Object.fromEntries(ext.settings.map(s => [s.key, s.default ?? 'mini']))
+  const settings = Object.fromEntries(ext.settings.map(s => [s.key, s.default ?? (s.key === 'host' ? 'mini' : '')]))
   const hosts = [{ id: 'mini', name: 'Mac mini', online: true }, { id: 'book', name: 'Book', online: true }]
   const storage = {}
   const calls = []
@@ -36,7 +36,14 @@ function sandbox() {
               if (app.storageFailure) throw Error('disk full')
               storage[key] = structuredClone(value)
               return null
-            case 'settings.get': return settings[key]
+            case 'settings.get':
+              assert.notEqual(key, 'apiToken')
+              return settings[key]
+            case 'settings.secret':
+              assert.equal(key, 'apiToken')
+              return settings.apiToken || null
+            case 'random.bytes': return (++id).toString(16).padStart(key * 2, '0')
+            case 'network.fetch': return app.fetch(key, value)
             case 'remote.hosts.list': return structuredClone(hosts)
             case 'remote.forward.list': return structuredClone(tunnels)
             case 'remote.forward.open': {
@@ -68,6 +75,9 @@ function sandbox() {
         clearTimeout(key) { timers.delete(key) }
       })
     },
+    advance(ms) { now += ms },
+    data: entry => handlers['view.data'](entry),
+    act: (entry, action, row) => handlers['view.action']({ ...entry, action, row }),
     tick(ms, elapsed = ms) {
       const [entry] = timers
       assert.equal(entry?.[1].ms, ms)
@@ -91,11 +101,12 @@ function sandbox() {
 const settle = () => new Promise(resolve => setImmediate(resolve))
 
 test('清单、加载即连接、事件和工具并发复用，定时检测断线', async () => {
-  assert.equal(plugin.version, '0.2.0')
-  assert.equal(plugin.version, json('package.json').version)
+  assert.equal(plugin.version, '0.4.0')
+  assert.equal(ext.settings.find(s => s.key === 'apiUrl').type, 'url')
+  assert.equal(ext.settings.find(s => s.key === 'apiToken').type, 'secret')
   assert.match(plugin.$schema, /1\.1\.0\/plugin\.schema/)
   assert.match(json('mcp.json').$schema, /1\.1\.0\/mcp\.schema/)
-  assert.deepEqual(ext.permissions, ['remote.hosts', 'remote.forward', 'sessions.summary', 'tools'])
+  assert.deepEqual(ext.permissions, ['remote.hosts', 'remote.forward', 'sessions.summary', 'tools', 'network.custom'])
   assert.deepEqual(ext.events, ['session.started'])
   assert.equal(ext.views[0].pane, true)
   assert.equal(ext.tools[0].name, 'ensure_tunnel')
@@ -110,7 +121,7 @@ test('清单、加载即连接、事件和工具并发复用，定时检测断�
   assert.equal(result.assistantChecked, false)
   assert.match(panel.text, /自动连接已开启.*复用/)
   assert.match(panel.text, /手动启动助手/)
-  assert.equal(panel.actions.length, 3)
+  assert.ok(panel.actions.some(a => a.open?.view === 'hosts'))
   assert.throws(() => s.ensure({ hostId: 'book' }), /不接受参数/)
   assert.equal(s.opens().length, 1)
   s.tunnels.pop()
@@ -225,7 +236,7 @@ test('错误配置、自身和无归属端口冲突拒绝连接，不关闭无�
   const s = sandbox()
   s.settings.host = ''
   s.activate()
-  assert.match((await s.panel()).text, /填写对端/)
+  assert.match((await s.panel()).text, /选择已配对电脑/)
   await s.set('local', '0')
   assert.equal((await s.set('host', 'mini')).state, 'invalid')
   for (const bad of ['0xFF', '65536', '1e2', '65535.5']) assert.equal((await s.set('local', bad)).state, 'invalid')
@@ -254,4 +265,282 @@ test('暂停关闭失败只重试关闭，写入开关失败不谎报持久化',
   s.storageFailure = true
   assert.match((await s.action('connect')).error, /无法保存开关/)
   assert.equal(s.opens().length, 1)
+})
+
+const home = { view: 'tunnels' }
+const hosts = { view: 'hosts' }
+const url = 'http://127.0.0.1:43803'
+const secret = 'a3'.repeat(32)
+const ready = { name: 'src/入口.js', state: 'ready' }
+const conflict = { name: 'test.js', state: 'conflict' }
+const review = 'one-use-review'
+const reply = value => ({ status: 200, headers: {}, body: JSON.stringify({ value }) })
+const refused = error => ({ status: 200, body: JSON.stringify({ error }) })
+
+function configured() {
+  const s = sandbox()
+  Object.assign(s.settings, { apiUrl: url, apiToken: secret })
+  s.requests = []
+  const projects = [{ project: 'demo', root: '/fake/demo', tasks: [] }]
+  s.list = { role: 'hand', version: '0.4.0', projects }
+  s.fetch = async (endpoint, init) => {
+    const body = JSON.parse(init.body)
+    s.requests.push(body)
+    assert.equal(endpoint, url + '/v1')
+    assert.equal(init.method, 'POST')
+    assert.equal(init.headers.Authorization, 'Bearer ' + secret)
+    assert.equal(init.headers['Content-Type'], 'application/json')
+    assert.ok(init.timeoutMs >= 1000 && init.timeoutMs < 30000)
+    if (s.respond) return s.respond(body)
+    const { op, task, paths, mode } = body
+    if (op === 'list') return reply(s.list)
+    if (op === 'prepare') {
+      const t = { task: mode === 'persistent' ? 'main' : 'task-a', mode, path: '/fake/' + mode }
+      if (!projects[0].tasks.some(old => old.task === t.task)) projects[0].tasks.push(t)
+      return reply({ ...t, rev: 'main@abc' })
+    }
+    const result = { task, rev: 'main@abc', written: [], changes: [ready, conflict] }
+    if (op === 'diff') {
+      const change = result.changes.find(c => c.name === paths[0])
+      return reply({ ...result, review, changes: [{ ...change, patch: '+hello\n-```\n' }] })
+    }
+    if (op === 'apply') result.written = paths
+    return reply(result)
+  }
+  s.activate()
+  return s
+}
+
+async function projectEntry(s) {
+  const result = await s.action('list')
+  assert.ok(result.open, result.error)
+  const list = await s.data(result.open)
+  return list.rows[0].actions[0].open
+}
+
+async function prepared(s, mode = 'persistent') {
+  const project = await projectEntry(s)
+  assert.ok((await s.act(project, mode)).notice)
+  const result = await s.act(project, 'prepare.' + mode)
+  assert.ok(result.open, result.error)
+  const task = result.open
+  const changes = (await s.act(task, 'status')).open
+  return { project, task, changes }
+}
+
+async function previewFile(s) {
+  const { changes } = await prepared(s)
+  const entry = (await s.act(changes, 'diff', '0')).open
+  const view = await s.data(entry)
+  return { entry, action: view.actions[0].id }
+}
+
+test('可选离线电脑，排除自身，旧设置与选择均可用，换电脑不解除暂停', async () => {
+  const s = configured()
+  s.hosts.push({ id: 'self', name: 'Self', isSelf: true, online: true })
+  s.hosts[1].online = false
+  await s.action('close')
+  assert.deepEqual(Array.from((await s.data(hosts)).rows, r => r.id), ['mini', 'book'])
+  for (const row of ['self', 'unknown']) assert.ok((await s.act(hosts, 'choose', row)).error)
+  await s.act(hosts, 'choose', 'book')
+  s.activate()
+  assert.equal((await s.ensure()).mapping.hostId, 'book')
+  assert.equal(s.storage.paused, true)
+  assert.ok((await s.action('list')).error)
+  assert.equal(s.requests.length, 0)
+  s.hosts[1].online = true
+  await s.action('connect')
+  assert.equal(s.tunnels[0].hostId, 'book')
+  await s.set('host', 'old')
+  assert.equal((await s.ensure()).mapping.hostId, 'old')
+})
+
+test('设置、唤醒和隧道重连不请求助手，拒绝非回环、路径、缺失密钥及其他转发端口', async () => {
+  const s = configured()
+  await s.event()
+  await s.panel()
+  await s.tick(15000)
+  for (const bad of ['', 'https://example.com', 'http://localhost:43803', url + '@example.com',
+    url + '/other', url + '?x', url + '#x', url + '\n', 'http://127.0.0.1:65536',
+    'http://127.0.0.1:43801', 'http://127.0.0.1:43802']) {
+    await s.set('apiUrl', bad)
+    assert.ok((await s.action('list')).error, bad)
+  }
+  await s.set('apiUrl', url)
+  await s.set('apiToken', '')
+  assert.ok((await s.action('list')).error)
+  await s.set('apiToken', secret)
+  s.tunnels.push({ ...unrelated, localPort: 43803 })
+  assert.ok((await s.action('list')).error)
+  assert.equal(s.requests.length, 0)
+  assert.ok(!JSON.stringify(s.storage).includes(secret))
+})
+
+test('只显示授权项目，绑定模式持久化，隐藏和解绑均不触发助手变更', async () => {
+  const s = configured()
+  s.list.projects.push({ project: 'other', root: '/fake/other', tasks: [] })
+  const project = await projectEntry(s)
+  assert.ok((await s.act(project, 'prepare.isolated')).error)
+  const forged = { ...project, params: { ...project.params, project: 'not-authorized' } }
+  assert.ok((await s.act(forged, 'persistent')).error)
+  await s.act(project, 'persistent')
+  s.activate()
+  const bound = (await s.action('list')).open
+  assert.deepEqual(Array.from((await s.data(bound)).rows, r => r.title), ['demo'])
+  const p = (await s.data(bound)).rows[0].actions[0].open
+  assert.ok((await s.data(p)).actions.some(a => a.id === 'prepare.persistent'))
+  await s.act(p, 'isolated')
+  assert.ok((await s.act(p, 'prepare.persistent')).error)
+  await s.act(p, 'unbind')
+  assert.equal((await s.data(bound)).rows.length, 0)
+  s.list.projects.shift()
+  assert.equal((await projectEntry(s)).params.project, 'other')
+  assert.ok((await s.act(p, 'isolated')).error)
+  assert.ok(s.requests.every(r => r.op === 'list'))
+})
+
+test('常驻复用、任务路径、安全刷新、冲突只读，ready 仅凭同一单文件预览确认写回一次', async () => {
+  const s = configured()
+  const { project, task } = await prepared(s)
+  await s.act(project, 'prepare.persistent')
+  const list = (await s.data(project)).actions.find(a => a.open?.view === 'tasks')
+  assert.equal((await s.data(list.open)).rows.length, 1)
+  const detail = await s.data(task)
+  assert.match(detail.subtitle, /本地模式/)
+  assert.equal(detail.fields[1].value, '/fake/persistent')
+  const changes = (await s.act(task, 'pull')).open
+  const rows = (await s.data(changes)).rows
+  assert.equal(rows[1].badges[0].text, 'conflict')
+  const readOnly = (await s.act(changes, 'diff', rows[1].id)).open
+  assert.equal((await s.data(readOnly)).actions.length, 0)
+  assert.ok((await s.act(readOnly, 'apply.' + readOnly.params.preview)).error)
+  const file = (await s.act(changes, 'diff', rows[0].id)).open
+  const view = await s.data(file)
+  assert.match(view.body, /^````diff/)
+  const confirm = view.actions[0]
+  assert.equal(confirm.destructive, true)
+  assert.ok(confirm.confirm.includes(ready.name))
+  assert.ok(!JSON.stringify([view, file, s.storage]).includes(review))
+  assert.ok(!JSON.stringify([view, file, s.storage]).includes(secret))
+  assert.ok(!JSON.stringify(s.storage).includes('/fake'))
+  assert.ok((await s.act(file, confirm.id)).notice)
+  assert.ok((await s.act(file, confirm.id)).error)
+  assert.equal((await s.data(file)).actions.length, 0)
+  assert.match((await s.data(changes)).empty.title, /已写回/)
+  assert.ok((await s.act(changes, 'diff', '0')).error)
+  assert.deepEqual(s.requests, [
+    { op: 'list' },
+    { op: 'prepare', project: 'demo', mode: 'persistent' },
+    { op: 'status', project: 'demo', task: 'main' },
+    { op: 'prepare', project: 'demo', mode: 'persistent' },
+    { op: 'refresh', project: 'demo', task: 'main' },
+    { op: 'diff', project: 'demo', task: 'main', paths: [conflict.name] },
+    { op: 'diff', project: 'demo', task: 'main', paths: [ready.name] },
+    { op: 'apply', project: 'demo', task: 'main', paths: [ready.name], review }
+  ])
+})
+
+test('独立任务不能刷新，拒绝伪造行和绝对路径，活动项目与任务不可由参数替换', async () => {
+  const s = configured()
+  const { task, changes } = await prepared(s, 'isolated')
+  assert.equal((await s.data(task)).actions.some(a => a.id === 'pull'), false)
+  assert.ok((await s.act(task, 'pull')).error)
+  assert.ok((await s.act(changes, 'diff', '/etc/passwd')).error)
+  assert.ok((await s.act({ ...task, params: { ...task.params, task: 'other' } }, 'status')).error)
+  assert.equal(s.requests.length, 3)
+  for (const name of ['/abs', '../outside', 'C:\\file', 'a/../b', 'a\nb']) {
+    s.respond = b => reply({ task: b.task, written: [], changes: [{ name, state: 'ready' }] })
+    assert.ok((await s.act(task, 'status')).error)
+  }
+  assert.ok(s.requests.every(r => !r.paths))
+})
+
+test('预览超时、刷新、暂停、改设置、脚本重载后均拒绝旧写回', async () => {
+  for (const invalidate of [
+    (s) => s.advance(300000),
+    (s) => s.action('list'),
+    (s) => s.action('close'),
+    (s) => s.set('apiUrl', url + '/'),
+    (s) => s.activate()
+  ]) {
+    const s = configured()
+    const { entry, action } = await previewFile(s)
+    await invalidate(s)
+    assert.ok((await s.act(entry, action)).error)
+    assert.equal(s.requests.some(r => r.op === 'apply'), false)
+  }
+})
+
+test('只接受本次预览视图签发的确认，发送前再次检查有效期', async () => {
+  const s = configured()
+  const { changes } = await prepared(s)
+  const entry = (await s.act(changes, 'diff', '0')).open
+  assert.ok((await s.act(entry, 'apply.' + entry.params.preview)).error)
+  const old = (await s.data(entry)).actions[0].id
+  const action = (await s.data(entry)).actions[0].id
+  assert.ok((await s.act(entry, old)).error)
+  s.advance(299999)
+  const pending = s.act(entry, action)
+  s.advance(1)
+  assert.match((await pending).error, /过期/)
+  assert.equal(s.requests.some(r => r.op === 'apply'), false)
+})
+
+test('拒绝助手判定过期、超长结果、超时和异常回显，失败后不重发', async () => {
+  for (const [respond, reason] of [
+    [() => refused('missing or stale review'), /过期/],
+    [() => refused('result over 1 MiB, use CLI and check status'), /过大/],
+    [() => { throw Error('The response is larger than 256 KB') }, /过大/],
+    [() => { throw Error('Timed out ' + secret) }, /超时/],
+    [() => refused('unexpected ' + secret), /助手请求失败/],
+    [() => reply({ task: 'main', written: [], changes: [] }), /不完整/]
+  ]) {
+    const s = configured()
+    const { entry, action } = await previewFile(s)
+    s.respond = respond
+    const result = await s.act(entry, action)
+    assert.match(result.error, reason)
+    if (reason.test('过期')) assert.doesNotMatch(result.error, /结果未知/)
+    else assert.match(result.error, /结果未知/)
+    assert.ok((await s.act(entry, action)).error)
+    await s.tick(15000)
+    await s.event()
+    assert.ok(!JSON.stringify([result, s.storage, await s.panel()]).includes(secret))
+    assert.equal(s.requests.filter(r => r.op === 'apply').length, 1)
+  }
+})
+
+test('丢失凭证、错文件和过长补丁均无写回入口', async () => {
+  const s = configured()
+  const { changes } = await prepared(s)
+  for (const [change, token] of [
+    [{ ...ready, patch: 'a' }, undefined],
+    [{ ...ready, name: 'wrong', patch: 'a' }, review],
+    [{ ...ready, patch: 'a'.repeat(20000) }, review],
+    [{ ...ready, patch: secret }, review],
+    [ready, review]
+  ]) {
+    s.respond = () => reply({ task: 'main', changes: [change], written: [], review: token })
+    assert.ok((await s.act(changes, 'diff', '0')).error)
+  }
+})
+
+test('准备中并发点击及暂停，保留未知结果提示，不因重连重放', async () => {
+  const s = configured()
+  const project = await projectEntry(s)
+  await s.act(project, 'isolated')
+  const gate = Promise.withResolvers()
+  s.respond = () => gate.promise
+  const prepare = () => s.act(project, 'prepare.isolated')
+  const pending = prepare()
+  await settle()
+  assert.ok((await prepare()).error)
+  await s.action('close')
+  assert.equal(s.storage.paused, true)
+  gate.resolve(reply({ task: 'new', mode: 'isolated', path: '/fake/new' }))
+  assert.match((await pending).error, /结果未知/)
+  await s.action('connect')
+  assert.ok((await prepare()).error)
+  assert.equal(s.requests.filter(r => r.op === 'prepare').length, 1)
+  assert.match((await s.panel()).text, /勿重复操作/)
 })

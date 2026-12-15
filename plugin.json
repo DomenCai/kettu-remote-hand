@@ -2,14 +2,14 @@
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "kettu-remote-hand",
   "displayName": "Remote Hand",
-  "version": "0.2.0",
-  "description": "通过已配对的 Kettu 主机连接项目助手，准备隔离镜像并按路径写回。",
+  "version": "0.4.0",
+  "description": "通过已配对电脑管理常驻镜像和独立任务，预览单个文件后确认写回。",
   "extensions": {
     "sh.kettu": {
       "format": 1,
       "api": 1,
       "script": "./sh.kettu/main.js",
-      "permissions": ["remote.hosts", "remote.forward", "sessions.summary", "tools"],
+      "permissions": ["remote.hosts", "remote.forward", "sessions.summary", "tools", "network.custom"],
       "events": ["session.started"],
       "tools": [
         {
@@ -19,12 +19,21 @@
         }
       ],
       "settings": [
-        { "key": "host", "type": "string", "title": "对端 Kettu 主机 ID" },
+        { "key": "host", "type": "string", "title": "旧版对端 ID（可留空，推荐在面板选择电脑）" },
         { "key": "local", "type": "string", "title": "本地隧道端口（peerPort）", "default": "43802" },
-        { "key": "remote", "type": "string", "title": "对端助手端口（port）", "default": "43801" }
+        { "key": "remote", "type": "string", "title": "对端助手端口（port）", "default": "43801" },
+        { "key": "apiUrl", "type": "url", "title": "本机助手面板地址", "description": "填写本机助手 panel 给出的地址，例如 http://127.0.0.1:43803。请勿填写隧道地址。" },
+        { "key": "apiToken", "type": "secret", "title": "本机助手面板令牌", "description": "仅填写本机 api.token 内容，禁止使用项目密钥或对端令牌。" }
       ],
       "views": [
-        { "id": "tunnels", "kind": "actions", "title": { "en": "Remote Hand", "zh-CN": "远程助手" }, "pane": true }
+        { "id": "tunnels", "kind": "actions", "title": { "en": "Remote Hand", "zh-CN": "远程助手" }, "pane": true },
+        { "id": "hosts", "kind": "list", "title": { "en": "Paired computers", "zh-CN": "已配对电脑" } },
+        { "id": "projects", "kind": "list", "title": { "en": "Projects", "zh-CN": "项目绑定" } },
+        { "id": "project", "kind": "detail", "title": { "en": "Mirror mode", "zh-CN": "镜像模式" } },
+        { "id": "tasks", "kind": "list", "title": { "en": "Tasks", "zh-CN": "任务列表" } },
+        { "id": "task", "kind": "detail", "title": { "en": "Task path", "zh-CN": "任务路径" } },
+        { "id": "changes", "kind": "list", "title": { "en": "Changes", "zh-CN": "差异与冲突" } },
+        { "id": "preview", "kind": "detail", "title": { "en": "File preview", "zh-CN": "单文件预览" } }
       ]
     }
   }
