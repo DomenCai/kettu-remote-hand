@@ -1,0 +1,23 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "kettu-remote-hand",
+  "displayName": "Remote Hand",
+  "version": "0.1.0",
+  "description": "通过已配对的 Kettu 主机连接项目助手，准备隔离镜像并按路径写回。",
+  "extensions": {
+    "sh.kettu": {
+      "format": 1,
+      "api": 1,
+      "script": "./sh.kettu/main.js",
+      "permissions": ["remote.hosts", "remote.forward"],
+      "settings": [
+        { "key": "host", "type": "string", "title": "对端 Kettu 主机 ID" },
+        { "key": "local", "type": "string", "title": "本地隧道端口（peerPort）", "default": "43802" },
+        { "key": "remote", "type": "string", "title": "对端助手端口（port）", "default": "43801" }
+      ],
+      "views": [
+        { "id": "tunnels", "kind": "actions", "title": { "en": "Remote Hand", "zh-CN": "远程助手" }, "pane": true }
+      ]
+    }
+  }
+}
