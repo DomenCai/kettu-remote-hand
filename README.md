@@ -15,7 +15,7 @@ npm test
 npm run bundle
 ```
 
-测试在临时目录建立真实仓库，启动双端助手、CLI 和多个 stdio MCP 进程。两端直接连接对方的 127.0.0.1 随机端口。验证 HTTP 单文件预览和写回、多项目授权、旧任务续用、常驻刷新、4,041 文件的大仓增量、重启、并发启动、未提交及未跟踪文件、补丁、索引不变、指定路径写回、批次冲突、并发竞争、链接越界、分支漂移、错误密钥和项目、命令白名单。面板通过 Node VM 模拟 Kettu API 和定时器，并经真实回环 HTTP 驱动双端助手。测试覆盖唤醒、复用、断线、退避、时钟回拨、并发改配置及暂停重载。面板回归可运行 `node --test test/panel.test.mjs`。测试需要允许回环监听，不访问真实设备或已安装的 Kettu，也不依赖 Kettu 源码。
+测试在临时目录建立真实仓库，启动双端助手、CLI 和多个 stdio MCP 进程。两端直接连接对方的 127.0.0.1 随机端口。验证 HTTP 单文件预览和写回、多项目授权、旧任务续用、常驻刷新、4,041 文件的大仓增量、重启、并发启动、未提交及未跟踪文件、补丁、索引不变、指定路径写回、批次冲突、并发竞争、链接越界、分支漂移、错误密钥和项目、预设白名单、信任开关、工作区一致性、命令去重、异步取消和多字节日志截断。面板通过 Node VM 模拟 Kettu API 和定时器，并经真实回环 HTTP 驱动双端助手。测试覆盖唤醒、复用、断线、退避、时钟回拨、并发改配置及暂停重载。面板回归可运行 `node --test test/panel.test.mjs`。测试需要允许回环监听，不访问真实设备或已安装的 Kettu，也不依赖 Kettu 源码。
 
 `dist/remote-hand/` 是可独立复制的本地插件目录。只打包清单、QuickJS、Skill、Node 源码和本文。不要安装整个开发仓库。两端各保留一份解包目录供手动启动助手，在 Kettu 的本地插件安装入口选择含 `plugin.json` 的这一层，审阅并启用脚本、MCP 和 Skill。确保 Kettu 启动的进程也能在 PATH 找到 Node。接口依据 Kettu `2804e8d`，两份 manifest schema 均为 1.1.0。
 
@@ -70,7 +70,7 @@ npm run bundle
 
    使用已注册主仓下的 linked worktree 绝对路径。**省略 worktree 参数**，不要再次建树。跨机或工具派发已有 linked worktree 时，宿主可将其归回主项目。子会话直接在返回的任务路径工作。Hand 主会话也可传 task 核对差异和写回。
 
-2. **Brain 的 Claude / Codex 主导**。在 Brain 的 main 根直接调用 `hand_prepare` 或 CLI 的 `prepare`。用户用返回的 Brain 绝对任务路径打开「本地模式」顶层会话，避免再次创建 worktree。手动打开会注册为独立项目，侧栏会多一条临时项目，可归组。常驻模式使用返回的 main 本身，独立模式仅使用返回的任务目录。需要反向委派时，获授权的 Brain 顶层会话也可用 `list_targets` 和 `list_agents` 核实 Hand 主机、项目与代理，再调用 `start_session`。明确源项目的操作权限，勿将镜像路径当成 Hand 路径。两个方向派出的子会话都不能再次派发。子会话执行 Hand 命令可直接用 `hand_run`，无须另派会话。
+2. **Brain 的 Claude / Codex 主导**。在 Brain 的 main 根直接调用 `hand_prepare` 或 CLI 的 `prepare`。用户用返回的 Brain 绝对任务路径打开「本地模式」顶层会话，避免再次创建 worktree。手动打开会注册为独立项目，侧栏会多一条临时项目，可归组。常驻模式使用返回的 main 本身，独立模式仅使用返回的任务目录。需要反向委派时，获授权的 Brain 顶层会话也可用 `list_targets` 和 `list_agents` 核实 Hand 主机、项目与代理，再调用 `start_session`。明确源项目的操作权限，勿将镜像路径当成 Hand 路径。两个方向派出的子会话都不能再次派发。子会话执行 Hand 命令可直接用 `hand_exec` 或预设 `hand_run`，无须另派会话。
 
 3. **Bot**。可在 bind 末尾追加专用控制目录，仅为该精确 cwd 开放 prepare。Bot 主会话需有对应 MCP 和派发权限，也可由人先 prepare。在 Brain 授权该项目专属的额外目录 `/Users/mini/Mirrors/demo/tasks` 或单个任务目录，用已有任务路径派发，避免可写项目授权触发强制再建树。不要授权跨项目上级目录。父目录授权包含同项目其他任务，需隔离时只授权单个目录。若宿主强制另建树，停止并改用手动本地模式。
 
@@ -103,8 +103,30 @@ node "$RH" status '{"task":"<完整 task UUID>"}'
 | hand_diff | diff | 可选 paths，返回基线到镜像的全文件文本补丁及 review |
 | hand_apply | apply | 必填非空相对 paths，建议带同组路径的 review，返回 written |
 | hand_run | run | 必填预设 command 名称，返回 exit、signal、stdout、stderr |
+| hand_exec | exec | 必填 shell 字符串 command，可选 cwd、timeoutMs、waitMs、job |
+| hand_wait | wait | 必填 job，可选 waitMs、stdoutOffset、stderrOffset |
+| hand_cancel | cancel | 必填 job，终止本任务的指定命令，已结束则返回结果 |
+| hand_jobs | jobs | 列出本任务近期的 job、started（毫秒时间戳）及 status |
 
 除 prepare 外，Hand 从真实根调用时必须传 task，Brain 从常驻根或独立任务根调用时禁止传 task。助手只匹配真实 cwd，拒绝子目录、任意项目参数、绝对文件路径或额外 argv。stdio MCP 和 CLI 使用私有 Unix socket。首次准备和刷新返回的 transferred、bytes、batches 统计拉取的正文，未计清单、协议开销和去重命中。
+
+### 在可信 Hand 运行命令
+
+两端同步更新助手并启用双向隧道。新旧项目均默认仅允许预设。停止 Hand 助手，在 Hand 插件目录运行 `node src/cli.mjs trust demo on`，再启动助手。仅已绑定项目可设为 `trustedExec: true`。关闭时停助手、执行 `node src/cli.mjs trust demo off` 再启动。Brain、面板令牌都不能开启权限。开启后，持有该项目密钥的设备可按 Hand 用户权限运行任意 shell，无逐条审批。仅向完全信任的设备和代码开放。
+
+```sh
+# Brain 镜像根，Hand 真实根调用时在每个 JSON 中另传 task
+node "$RH" exec '{"command":"pnpm test","waitMs":500,"timeoutMs":600000}'
+node "$RH" jobs
+node "$RH" wait '{"job":"<命令 ID>","waitMs":2000,"stdoutOffset":0,"stderrOffset":0}'
+node "$RH" cancel '{"job":"<命令 ID>"}'
+```
+
+1. 两种命令都先检查镜像 HEAD、Hand 分支和同步范围内的完整路径、内容与可执行位。发现差异先用 status、diff 核对。按授权 apply，常驻任务可明确 refresh，冲突须人工合并。不会自动改文件或基线。忽略项、依赖和未纳入快照的文件不参与一致性保证。执行期间同一 Hand 根拒绝其他命令和 apply，整台助手最多同时执行 4 个命令。避免并行外部修改。
+2. exec 使用 Hand 用户登录 shell 的非交互 `-lc`，默认在真实根启动。cwd 仅可指定已存在的根内相对目录，禁止链接跳转。沿用 Hand 的 PATH 并补入 mise、pnpm、Homebrew 常见路径。仅取本机基础环境变量，不接受远端环境或转发 Agent 凭据。登录脚本仍会生效。工作目录不构成沙箱，命令可自行访问其他目录、改变仓库或打印敏感信息。
+3. command 最多 32 KiB。超时默认 5 分钟，timeoutMs 为 1 至 1800000。waitMs 为 0 至 5000，exec 默认等 500 ms，wait 默认立即返回。status 为 running 时继续 wait，exited 核对 exit 和 signal，另有 timeout、cancelled、failed、unknown。超时、取消、助手正常关闭和主进程退出均清理命令进程组。请勿启动后台服务，主动脱离进程组的进程须自行核查。
+4. stdout 和 stderr 分别分页，每页最多 16384 个 UTF-16 码元。首次 exec 已含首段，续读把 next 的两个字段原样展开传给 wait。more 表示当前还有未读前段，即使已退出也要读完。每路保留前 2 MiB，超限继续消费，truncated 为 true，stdoutTail、stderrTail 提供各自超限部分最后至多 4096 个码元的快照，不要逐页拼接尾部。输出按 UTF-8 解码。
+5. task 是镜像标识，job 是一次命令标识。默认每次新调用生成新 job。需要去重时预先提供当前 13 位毫秒时间戳、短横线及小写 UUID 拼成的 job，首次提交时钟误差不超过 60 秒。相同 job 仅取原结果，变更命令、目录、超时或任务会被拒绝。断线查 jobs 和 wait，禁止盲目重发 exec。Hand 私有目录保留最近约 24 小时的结果，最多 256 条，总量超过 128 MiB 时新任务会清理旧记录。助手异常退出留下的运行记录标为 unknown，不接管 PID、不重跑，须到 Hand 核实副作用及残留进程。
 
 ## 用面板完成一次写回
 
@@ -137,6 +159,6 @@ node "$RH" status '{"task":"<完整 task UUID>"}'
 - 支持普通 UTF-8 文本，单文件最多 4 MiB，清单最多 12,000 项、128 MiB。两端仍扫描文件并交换哈希清单。Brain 按项目缓存 SHA-256 正文，首次及后续拉取每批最多 256 项、4 MiB。status 不传文件正文，diff 用本地缓存生成所选补丁（旧任务可按需读取旧基线），apply 只回传选中且需写入的正文，每次最多 4 MiB。diff 原文合计上限 8 MiB，单条协议消息上限 32 MiB，CLI 和隧道单次请求超时 120 秒。
 - 常驻首建要求 main 工作树、索引和 HEAD 树为空。旧主仓已有内容会拒绝填充，可继续用独立任务。初次传输完成并复核后才落盘，未就绪任务不列出。常驻首建中断后人工再次 prepare 仅补齐缺失内容，检测到已有文件不同会停止。独立任务始终新建，不清理旧任务。不要在镜像提交或切换 HEAD。
 - Hand 持有任务基线。同分支普通提交后重新核对实际文件。镜像独有修改为 ready，源项目独有修改为 hand-only，双方相同为 same，双方不同为 conflict。refresh 保留 ready 和 conflict，仅拉取安全的源项目变化并核实 same。不会自动合并、删除、改名或修改权限。遇到删除、切分支或无法可靠读取时停止，保留双方文件，先人工核查。
-- 每个真实根只运行一个 Hand 助手。两模式在同一助手内串行复核、写回和推进基线。Hand 不执行 add、commit、checkout。每文件同目录临时替换或排他新增，多文件无崩溃回滚。断线后先查 status，已相同的路径可手动 refresh 或通过 CLI/MCP 对明确核实的路径 apply（不带 review）推进基线，剩余 ready 重新预览后再授权。外部编辑器和 Git 不参与锁，避免写回时并行编辑、替换目录或切分支。替换不保证保留 ACL 和扩展属性。
-- 命令使用 Hand 固定可执行文件、参数、cwd 和精简环境，15 秒超时，输出上限 64 KiB。仅授权可信命令，避免解释器、交互程序和后台服务。测试脚本可能执行写回代码。超时后人工核查，助手不自动重试。
+- 每个真实根只运行一个 Hand 助手。两模式在同一助手内串行复核、写回和推进基线。同步逻辑不在 Hand 执行 add、commit、checkout。每文件同目录临时替换或排他新增，多文件无崩溃回滚。断线后先查 status，已相同的路径可手动 refresh 或通过 CLI/MCP 对明确核实的路径 apply（不带 review）推进基线，剩余 ready 重新预览后再授权。外部编辑器和 Git 不参与锁，避免写回时并行编辑、替换目录或切分支。替换不保证保留 ACL 和扩展属性。
+- hand_run 使用 Hand 固定可执行文件、参数、cwd 和精简环境，15 秒超时，每路保留前 64 KiB 和超限尾部。仅授权可信命令，避免解释器、交互程序和后台服务。测试脚本可能执行写回代码。超时后人工核查，助手不自动重试。
 - 无自动清理。保留所需差异后才可人工移除独立 worktree。两端状态记录、Brain 缓存和 Git 对象仍可能包含历史代码，请保护并自行管理保留期。

@@ -141,11 +141,10 @@ function preview(c, dir, files, changes, previous) {
   }
 }
 
-async function execute(c, peer, { op, task, mode = 'isolated', paths, command, review }) {
+async function execute(c, peer, { op, task, mode = 'isolated', paths, review }) {
   if (op === 'prepare') return prepare(c, peer, mode)
   const data = load(c, task)
   const dir = mirror(c, task, data)
-  if (op === 'run') return peer({ op, task, command })
   const files = mirrorFiles(dir)
   const brain = index(files)
   const request = { task, files, paths, action: op }
@@ -200,6 +199,12 @@ async function execute(c, peer, { op, task, mode = 'isolated', paths, command, r
 
 // 防止并发首建两个常驻任务，也让 refresh 与同项目写回有确定次序。
 export function brain(c, peer, request) {
+  // 查询和取消只依赖已绑定的任务，允许命令切换分支后继续取回结果。
+  if (['wait', 'cancel', 'jobs'].includes(request.op)) return peer(request)
+  if (['run', 'exec'].includes(request.op)) {
+    const dir = mirror(c, request.task, load(c, request.task))
+    return peer({ ...request, files: mirrorFiles(dir) })
+  }
   const next = (c.queue ?? Promise.resolve()).then(() => execute(c, peer, request))
   c.queue = next.catch(() => {})
   return next

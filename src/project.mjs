@@ -1,11 +1,15 @@
 import { allowed, check } from './files.mjs'
 import { atRoot, load, taskId } from './state.mjs'
 import { brain, taskAt } from './brain.mjs'
+import { validateJob } from './jobs.mjs'
 import { hand } from './hand.mjs'
 
 export const fields = {
   prepare: ['mode'], status: ['task'], diff: ['task', 'paths'], apply: ['task', 'paths', 'review'],
-  refresh: ['task'], run: ['task', 'command']
+  refresh: ['task'], run: ['task', 'command'],
+  exec: ['task', 'command', 'cwd', 'timeoutMs', 'waitMs', 'job'],
+  wait: ['task', 'job', 'waitMs', 'stdoutOffset', 'stderrOffset'],
+  cancel: ['task', 'job'], jobs: ['task']
 }
 
 function validate({ op, ...args }) {
@@ -16,6 +20,7 @@ function validate({ op, ...args }) {
     check(Array.isArray(args.paths) && args.paths.length && args.paths.every(allowed) &&
       args.paths.length === new Set(args.paths).size, 'invalid paths')
   }
+  if (['exec', 'wait', 'cancel'].includes(op)) validateJob({ op, ...args })
   if (op === 'run') check(typeof args.command === 'string', 'command required')
   if (Object.hasOwn(args, 'review')) check(typeof args.review === 'string', 'invalid review')
 }
@@ -24,11 +29,17 @@ export function dispatch(c, peer, request) {
   validate(request)
   if (request.op !== 'prepare') load(c, taskId(request.task))
   if (c.role === 'brain') return brain(c, peer, request)
-  return request.op === 'run' ? hand(c, request) : peer(request)
+  return peer(request)
 }
 
 export function remote(c, peer, request) {
-  return c.role === 'hand' ? hand(c, request) : dispatch(c, peer, request)
+  if (c.role === 'brain') return dispatch(c, peer, request)
+  if (['exec', 'run'].includes(request.op)) {
+    const { files, ...args } = request
+    validate(args)
+    check(Array.isArray(files), 'mirror required')
+  } else if (['wait', 'cancel', 'jobs'].includes(request.op)) validate(request)
+  return hand(c, request)
 }
 
 export function resolveLocal(config, { cwd, op, args }) {

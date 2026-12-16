@@ -23,8 +23,8 @@ async function port() {
   return n
 }
 
-function processAt(t, cwd, home, cmd, args) {
-  const child = spawn(cmd, args, { cwd, env: env(home), stdio: ['pipe', 'pipe', 'inherit'] })
+function processAt(t, cwd, home, cmd, args, extra = {}) {
+  const child = spawn(cmd, args, { cwd, env: { ...env(home), ...extra }, stdio: ['pipe', 'pipe', 'inherit'] })
   t.after(async () => {
     if (child.exitCode === null && !child.signalCode) {
       const exit = once(child, 'exit')
@@ -71,8 +71,8 @@ async function fixture(t, names, entry = cli) {
     if (result.error) throw Error(result.error)
     return result.value
   }
-  async function serve(home) {
-    const { child, lines } = processAt(t, tmp, home, process.execPath, [entry, 'serve'])
+  async function serve(home, extra) {
+    const { child, lines } = processAt(t, tmp, home, process.execPath, [entry, 'serve'], extra)
     assert.match((await lines.next()).value, /^ready /)
     return async () => {
       const exit = once(child, 'exit')

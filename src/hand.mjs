@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto'
-import { allowed, batchSize, check, describe, equal, git, hash, ignored, index, read, revision, run,
+import { allowed, batchSize, check, describe, equal, git, hash, ignored, index, read, revision,
   snapshot, validate, verify, write } from './files.mjs'
 import { atRoot, load, save } from './state.mjs'
+import { busy, jobRequest } from './jobs.mjs'
 
 function branch(rev) {
   return rev.slice(0, rev.lastIndexOf('@'))
@@ -92,6 +93,16 @@ export function hand(c, request) {
     return { task: id, ...data }
   }
   const data = load(c, task, ['pull', 'confirm', 'activate'].includes(op))
+  if (['run', 'exec', 'wait', 'cancel', 'jobs'].includes(op)) {
+    return jobRequest(c, request, () => {
+      sameBranch(c.root, data.rev)
+      validate(files)
+      const actual = snapshot(c.root)
+      const expected = index(files)
+      check(actual.files.length === files.length && actual.files.every(f => equal(f, expected.get(f.name))),
+        'workspace mismatch, check hand_status and hand_diff, resolve conflicts or explicitly apply/refresh before running')
+    })
+  }
   sameBranch(c.root, data.rev)
   if (op === 'pull') return pull(c, files)
   if (op === 'confirm') {
@@ -112,7 +123,7 @@ export function hand(c, request) {
     save(c, task, { ...data, pending: false })
     return {}
   }
-  if (op === 'run') return run(c.root, c.commands ?? {}, request.command)
+  if (op === 'commit' && action === 'apply') check(!busy(c), 'Hand busy, check running job')
   check(['inspect', 'commit'].includes(op) && ['status', 'diff', 'apply', 'refresh'].includes(action), 'operation denied')
   // 0.2 任务内嵌旧基线，按预览路径读取，写回后逐项转为哈希。
   data.files = data.files.map(f => f.text === undefined ? f : { ...describe(f), text: f.text })

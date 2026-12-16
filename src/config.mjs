@@ -65,7 +65,8 @@ function validate(raw, creating = false) {
     dirs.push(dir)
     return dir
   }
-  const configs = projects.map(({ project, root, controller, commands, legacy }) => {
+  const configs = projects.map(({ project, root, controller, commands, legacy, trustedExec }) => {
+    check(trustedExec === undefined || (role === 'hand' && typeof trustedExec === 'boolean'), 'invalid trustedExec')
     check(id(project) && !names.has(project.toLowerCase()), 'invalid or duplicate project')
     names.add(project.toLowerCase())
     register(root)
@@ -82,7 +83,7 @@ function validate(raw, creating = false) {
       check(key.length === 32 && !keys.has(key.toString('hex')), 'expected unique 32-byte project key')
       keys.add(key.toString('hex'))
     }
-    return { project, role, root, controller, commands, tasks, key, keyFile, home: rootHome }
+    return { project, role, root, controller, commands, trustedExec, tasks, key, keyFile, home: rootHome }
   })
   let token
   if (apiPort && !creating) {
@@ -123,6 +124,11 @@ export function configure(op, args) {
       fs.writeFileSync(keyFile, randomBytes(32), { flag: 'wx', mode: 0o600 })
     } else check(fs.existsSync(keyFile), 'securely copy pair-<project>.key before binding')
     result = { project, keyFile }
+  } else if (op === 'trust') {
+    const p = data.projects.find(p => p.project === project)
+    check(data.role === 'hand' && p && args.length === 2 && ['on', 'off'].includes(value), 'trust project on|off (Hand only)')
+    p.trustedExec = value === 'on'
+    result = { project, trustedExec: p.trustedExec }
   } else if (op === 'allow') {
     const p = data.projects.find(p => p.project === project)
     check(data.role === 'hand' && p && id(value) && rest.length && path.isAbsolute(rest[0]),

@@ -28,7 +28,7 @@ async function mcp(t, home, cwd) {
   }
   assert.equal((await rpc('initialize', { protocolVersion: '2025-06-18' })).protocolVersion, '2025-06-18')
   child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
-  assert.equal((await rpc('tools/list')).tools.length, 6)
+  assert.equal((await rpc('tools/list')).tools.length, 10)
   return async (op, args = {}) => {
     const res = await rpc('tools/call', { name: 'hand_' + op, arguments: args })
     if (res.isError) throw Error(res.content[0].text)
@@ -413,4 +413,108 @@ test('旧控制目录例外仅适用于同项目严格祖先，配置升级保�
     save({ ...common, projects: [record] })
     assert.throws(() => edit('auto', 'off'), /overlapping/)
   }
+})
+
+test('trusted shell over CLI and MCP, recovery and job isolation', { timeout: 30000 }, async t => {
+  const { hand, brain, repo, main, http, stopHand, serve, setup, tmp } = await fixture(t, ['one', 'two'])
+  const source = repo('one'), dir = main('one')
+  const cliCall = (op, args) => JSON.parse(execFileSync(process.execPath, [cli, op, JSON.stringify(args)],
+    { cwd: dir, env: env(brain), stdio: 'pipe' }))
+  const first = await mcp(t, brain, dir)
+  const { task } = await first('prepare', { mode: 'persistent' })
+  const other = await mcp(t, brain, (await first('prepare')).path)
+  const second = await mcp(t, brain, main('two'))
+  await second('prepare', { mode: 'persistent' })
+  const local = await mcp(t, hand, source)
+  const command = 'pwd'
+  await assert.rejects(first('exec', { command }), /disabled/)
+  await stopHand()
+  assert.throws(() => setup(hand, 'trust', 'wrong', 'on'))
+  setup(hand, 'trust', 'one', 'on')
+  const extra = { HOME: tmp, OPENAI_API_KEY: 'fixture', SSH_AUTH_SOCK: 'fixture' }
+  const stop = await serve(hand, extra)
+  await assert.rejects(second('exec', { command }), /disabled/)
+  await assert.rejects(http({ op: 'exec', project: 'one', task, command }), /denied/)
+  await assert.rejects(first('run', { command: 'pwd; id' }), /denied/)
+  await assert.rejects(first('exec', { command, env: {} }), /arguments/)
+  await assert.rejects(first('exec', { command, cwd: '../' }), /cwd/)
+  fs.symlinkSync(tmp, path.join(source, 'escape'))
+  await assert.rejects(first('exec', { command, cwd: 'escape' }), /cwd/)
+  fs.writeFileSync(path.join(dir, 'a'), 'changed')
+  await assert.rejects(first('exec', { command }), /workspace mismatch/)
+  await assert.rejects(first('run', { command }), /workspace mismatch/)
+  assert.equal(fs.readFileSync(path.join(source, 'a'), 'utf8'), 'one')
+  fs.writeFileSync(path.join(dir, 'a'), 'one')
+  fs.mkdirSync(path.join(source, 'sub'))
+  const index = fs.readFileSync(path.join(source, '.git/index'))
+  const r = cliCall('exec', { command: 'pwd; printf "%s" "$OPENAI_API_KEY$SSH_AUTH_SOCK$REMOTE_HAND_HOME"; echo err >&2; exit 7',
+    cwd: 'sub', waitMs: 3000 })
+  assert.equal(r.exit, 7)
+  assert.equal(r.stdout.trim(), path.join(source, 'sub'))
+  assert.equal(r.stderr.trim(), 'err')
+  const once = 'printf x >> .env.once; cat .env.once'
+  const short = await local('exec', { task, command: once })
+  assert.equal(short.stdout, 'x')
+  assert.equal((await first('exec', { job: short.job, command: once })).stdout, 'x')
+  assert.equal(fs.readFileSync(path.join(source, '.env.once'), 'utf8'), 'x')
+  await assert.rejects(first('exec', { job: short.job, command }), /already used/)
+  await assert.rejects(other('wait', { job: short.job }), /owner/)
+  const big = "awk 'BEGIN {for(i=0;i<20000;i++) printf \"中😀\"}'"
+  let page = await first('exec', { command: big, waitMs: 3000 })
+  let text = page.stdout
+  while (page.more) {
+    page = await first('wait', { job: page.job, ...page.next })
+    text += page.stdout
+  }
+  assert.equal(text, '中😀'.repeat(20000))
+  assert.equal((await first('exec', { command: 'sleep 30', timeoutMs: 100 })).status, 'timeout')
+  const flood = await first('exec', {
+    command: `emit() { awk 'BEGIN {for(i=0;i<400000;i++) printf "中😀"; print "尾部"}'; }; emit; emit >&2; exit 9`,
+    waitMs: 5000
+  })
+  assert.equal(flood.exit, 9)
+  assert.equal(flood.truncated, true)
+  assert.ok(flood.more)
+  for (const key of ['stdout', 'stderr']) {
+    assert.ok(flood[key].startsWith('中😀'))
+    assert.ok(flood[key + 'Tail'].endsWith('尾部\n'))
+    assert.ok(!flood[key + 'Tail'].includes('�'))
+  }
+  const last = await first('wait', { job: flood.job, stdoutOffset: 898776, stderrOffset: 898776 })
+  assert.equal(last.more, false)
+  assert.ok(!last.stdout.includes('�'))
+  assert.equal((await first('exec', { command: 'sleep 120 & echo done', waitMs: 2000 })).exit, 0)
+  const { job, status } = await first('exec', { command: 'echo start; sleep 120 & wait', waitMs: 0 })
+  assert.equal(status, 'running')
+  assert.equal((await http({ op: 'list' })).role, 'hand')
+  await assert.rejects(other('exec', { command }), /busy/)
+  await assert.rejects(other('cancel', { job }), /owner/)
+  assert.equal((await other('jobs')).jobs.length, 0)
+  const reconnect = await mcp(t, brain, dir)
+  assert.ok((await reconnect('jobs')).jobs.some(j => j.job === job))
+  const part = await reconnect('wait', { job, waitMs: 150 })
+  assert.equal(part.stdout, 'start\n')
+  git(source, 'branch', 'temporary')
+  git(source, 'symbolic-ref', 'HEAD', 'refs/heads/temporary')
+  const cancelled = cliCall('cancel', { job })
+  assert.equal(cancelled.status, 'cancelled')
+  assert.equal(cancelled.signal, 'SIGKILL')
+  assert.equal((await reconnect('wait', { job, ...part.next })).stdout, '')
+  assert.deepEqual(fs.readFileSync(path.join(source, '.git/index')), index)
+  git(source, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+  const pending = await first('exec', { command: 'sleep 120', waitMs: 0 })
+  await stop()
+  // 模拟助手在落盘占位后异常退出，不能将记录中的 PID 当作可接管进程。
+  const marker = path.join(hand, r.job + '.job')
+  const saved = JSON.parse(fs.readFileSync(marker, 'utf8'))
+  fs.writeFileSync(marker, JSON.stringify({ ...saved, status: 'running', exit: null }))
+  const stopAgain = await serve(hand, extra)
+  assert.equal((await first('cancel', { job: r.job })).status, 'unknown')
+  assert.equal((await first('wait', { job: pending.job })).status, 'cancelled')
+  assert.equal((await first('wait', { job })).status, 'cancelled')
+  assert.equal((await first('exec', { job: short.job, command: once })).stdout, 'x')
+  await stopAgain()
+  setup(hand, 'trust', 'one', 'off')
+  await serve(hand, extra)
+  await assert.rejects(first('exec', { command }), /disabled/)
 })

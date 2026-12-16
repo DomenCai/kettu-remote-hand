@@ -1,3 +1,4 @@
+import { startCleanup, shutdown } from './jobs.mjs'
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -7,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { config, home, socketPath } from './config.mjs'
 import { panel, version } from './panel.mjs'
 import { local, remote, resolveLocal } from './project.mjs'
-import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'
+import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto'
 import { check, hash } from './files.mjs'
 
 const host = '127.0.0.1'
@@ -88,6 +89,7 @@ function server(handle) {
 
 // 隧道端口可以被其他进程占用。请求和响应都要认证，响应还绑定本次请求。
 export function listen(config) {
+  if (config.role === 'hand') startCleanup(home)
   const seen = new Map()
   const started = Date.now()
   const routing = new Map(config.projects.map(c => [hash(c.key), c]))
@@ -130,6 +132,7 @@ export function listen(config) {
     api.listen(config.apiPort, host, ready)
   })
   for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => {
+    shutdown()
     for (const service of services) service.close()
   })
 }
@@ -166,6 +169,8 @@ async function wake() {
 export async function invoke(op, args) {
   const c = config()
   const { autoStart, fingerprint } = c
+  if (op === 'exec' && args && typeof args === 'object' && !Array.isArray(args) && !Object.hasOwn(args, 'job'))
+    args = { ...args, job: Date.now() + '-' + randomUUID() }
   const request = { version, fingerprint, op, args, cwd: process.cwd() }
   if (!fs.existsSync(socketPath)) {
     check(autoStart, 'start local assistant with serve or enable auto')
@@ -177,6 +182,12 @@ export async function invoke(op, args) {
   const hello = await post({ socketPath }, JSON.stringify({ op: 'hello', version, fingerprint }))
   const instance = result(JSON.parse(hello.toString()))
   check(typeof instance === 'string', 'incompatible assistant, check manual serve')
-  const bytes = await post({ socketPath }, JSON.stringify({ ...request, instance }))
-  return result(JSON.parse(bytes.toString()))
+  try {
+    const bytes = await post({ socketPath }, JSON.stringify({ ...request, instance }))
+    return result(JSON.parse(bytes.toString()))
+  } catch (e) {
+    if (op === 'exec' && typeof args?.job === 'string' && args.job.length === 50)
+      throw Error(e.message + ' (job ' + args.job + ', check hand_wait before retrying)')
+    throw e
+  }
 }

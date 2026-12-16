@@ -224,16 +224,3 @@ export function write(root, entry, previous) {
     process.chdir(cwd)
   }
 }
-
-export function run(root, commands, name) {
-  check(typeof name === 'string' && Object.hasOwn(commands, name), 'command denied')
-  const argv = commands[name]
-  check(Array.isArray(argv) && argv.every(s => typeof s === 'string') && path.isAbsolute(argv[0]), 'bad command config')
-  const result = spawnSync(argv[0], argv.slice(1), {
-    cwd: root, encoding: 'utf8', timeout: 15000, killSignal: 'SIGKILL', maxBuffer: 64 * 1024,
-    env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LANG: 'en_US.UTF-8' },
-    stdio: ['ignore', 'pipe', 'pipe']
-  })
-  check(!result.error, 'command failed or timed out, check Hand before retrying')
-  return { exit: result.status, signal: result.signal, stdout: result.stdout, stderr: result.stderr }
-}
