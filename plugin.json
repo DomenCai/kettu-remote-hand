@@ -10,7 +10,10 @@
       "api": 1,
       "script": "./sh.kettu/main.js",
       "permissions": ["remote.hosts", "remote.forward", "sessions.summary", "tools", "network.custom"],
-      "events": ["session.started"],
+      "events": ["session.started", "session.turnEnded", "session.toolFinished"],
+      "actions": [
+        { "id": "open", "title": { "en": "Remote Hand", "zh-CN": "远程助手" }, "icon": "globe" }
+      ],
       "tools": [
         {
           "name": "ensure_tunnel",
@@ -19,14 +22,19 @@
         }
       ],
       "settings": [
-        { "key": "host", "type": "string", "title": "旧版对端 ID（可留空，推荐在面板选择电脑）" },
-        { "key": "local", "type": "string", "title": "本地隧道端口（peerPort）", "default": "43802" },
-        { "key": "remote", "type": "string", "title": "对端助手端口（port）", "default": "43801" },
-        { "key": "apiUrl", "type": "url", "title": "本机助手面板地址", "description": "填写本机助手 panel 给出的地址，例如 http://127.0.0.1:43803。请勿填写隧道地址。" },
-        { "key": "apiToken", "type": "secret", "title": "本机助手面板令牌", "description": "仅填写本机 api.token 内容，禁止使用项目密钥或对端令牌。" }
+        { "key": "apiToken", "type": "secret", "title": "本机助手面板令牌", "description": "双击 RemoteHand.command，复制本机面板密钥后在此粘贴一次。不要填邀请码或对端密钥。" },
+        { "key": "host", "type": "string", "title": "高级 · 旧版对端 ID（留空，面板选电脑）" },
+        { "key": "local", "type": "string", "title": "高级 · 本地隧道端口 peerPort（可留默认）", "default": "43802" },
+        { "key": "remote", "type": "string", "title": "高级 · 对端助手端口 port（可留默认）", "default": "43801" },
+        { "key": "apiUrl", "type": "url", "default": "http://127.0.0.1:43803", "title": "高级 · 本机助手地址（可留默认）", "description": "仅自定义端口时按 RemoteHand.command 输出填写。旧值为空时请填 http://127.0.0.1:43803，勿填隧道地址。" }
       ],
       "views": [
         { "id": "tunnels", "kind": "actions", "title": { "en": "Remote Hand", "zh-CN": "远程助手" }, "pane": true },
+        { "id": "pair", "kind": "form", "title": { "en": "Pair project", "zh-CN": "配对新项目" } },
+        { "id": "ticket", "kind": "detail", "title": { "en": "Invitation", "zh-CN": "一次性邀请" } },
+        { "id": "pending", "kind": "list", "title": { "en": "Pending", "zh-CN": "待完成配对" } },
+        { "id": "jobs", "kind": "list", "title": { "en": "Commands", "zh-CN": "命令记录" } },
+        { "id": "job", "kind": "detail", "title": { "en": "Result", "zh-CN": "命令结果" } },
         { "id": "hosts", "kind": "list", "title": { "en": "Paired computers", "zh-CN": "已配对电脑" } },
         { "id": "projects", "kind": "list", "title": { "en": "Projects", "zh-CN": "项目绑定" } },
         { "id": "project", "kind": "detail", "title": { "en": "Mirror mode", "zh-CN": "镜像模式" } },

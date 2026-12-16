@@ -473,6 +473,9 @@ test('trusted shell over CLI and MCP, recovery and job isolation', { timeout: 30
     waitMs: 5000
   })
   assert.equal(flood.exit, 9)
+  const summary = (await http({ op: 'jobs', project: 'one', task })).jobs.find(j => j.job === flood.job)
+  assert.equal(summary.exit, 9)
+  assert.deepEqual(Object.keys(summary).sort(), ['exit', 'job', 'signal', 'started', 'status'])
   assert.equal(flood.truncated, true)
   assert.ok(flood.more)
   for (const key of ['stdout', 'stderr']) {
@@ -487,6 +490,11 @@ test('trusted shell over CLI and MCP, recovery and job isolation', { timeout: 30
   const { job, status } = await first('exec', { command: 'echo start; sleep 120 & wait', waitMs: 0 })
   assert.equal(status, 'running')
   assert.equal((await http({ op: 'list' })).role, 'hand')
+  const query = { project: 'one', task }
+  assert.ok((await http({ op: 'jobs', ...query })).jobs.some(j => j.job === job && j.status === 'running'))
+  assert.equal((await http({ op: 'wait', ...query, job })).status, 'running')
+  await assert.rejects(http({ op: 'cancel', ...query, project: 'two', job }))
+  await assert.rejects(http({ op: 'cancel', ...query, command, job }), /arguments/)
   await assert.rejects(other('exec', { command }), /busy/)
   await assert.rejects(other('cancel', { job }), /owner/)
   assert.equal((await other('jobs')).jobs.length, 0)
@@ -496,6 +504,7 @@ test('trusted shell over CLI and MCP, recovery and job isolation', { timeout: 30
   assert.equal(part.stdout, 'start\n')
   git(source, 'branch', 'temporary')
   git(source, 'symbolic-ref', 'HEAD', 'refs/heads/temporary')
+  await http({ op: 'cancel', ...query, job })
   const cancelled = cliCall('cancel', { job })
   assert.equal(cancelled.status, 'cancelled')
   assert.equal(cancelled.signal, 'SIGKILL')

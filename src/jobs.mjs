@@ -178,10 +178,10 @@ export async function jobRequest(c, request, verify) {
   if (op === 'jobs') {
     const jobs = []
     for (const { target } of history(c.home)) {
-      const { project, root, task: owner, started, job, status } = JSON.parse(fs.readFileSync(target, 'utf8'))
+      const { project, root, task: owner, started, job, status, exit, signal } = JSON.parse(fs.readFileSync(target, 'utf8'))
       if (project !== c.project || root !== c.root || owner !== task) continue
       const live = active.get(root)?.record.job === job
-      jobs.push({ job, started, status: !live && status === 'running' ? 'unknown' : status })
+      jobs.push({ job, started, exit, signal, status: !live && status === 'running' ? 'unknown' : status })
     }
     return { task, jobs }
   }
@@ -226,6 +226,9 @@ export async function jobRequest(c, request, verify) {
   const stdout = chunk(record.stdout, stdoutOffset), stderr = chunk(record.stderr, stderrOffset)
   const next = { stdoutOffset: stdoutOffset + stdout.length, stderrOffset: stderrOffset + stderr.length }
   const more = next.stdoutOffset < record.stdout.length || next.stderrOffset < record.stderr.length
-  const { status, exit, signal, truncated, started, stdoutTail, stderrTail } = record
+  const { status, exit, signal, truncated, started } = record
+  const tail = key => record[key + 'Tail'] ?? (record[key].length > page
+    ? record[key].slice(-4096).replace(/^[\udc00-\udfff]/, '') : undefined)
+  const stdoutTail = tail('stdout'), stderrTail = tail('stderr')
   return { task, job, started, status, exit, signal, stdout, stderr, next, more, truncated, stdoutTail, stderrTail }
 }

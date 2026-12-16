@@ -6,11 +6,11 @@ import { invoke } from './wire.mjs'
 const descriptions = {
   prepare: '准备镜像，默认每次新建 isolated，persistent 复用常驻目录。',
   refresh: '常驻任务按需拉取安全的 Hand 变化，保留冲突。',
-  status: '按任务基线检查两端差异与冲突。',
+  status: '镜像编辑前先按基线检查两端差异与冲突，仅按授权审阅写回。测试、构建和 Git 用 hand_exec 在源电脑执行，不在镜像机运行。',
   diff: '显示指定文件或全部文件从基线到镜像的文本补丁。',
   apply: '按明确授权的相对路径批量写回 Hand，先 diff 确认内容。',
   run: '在 Hand 项目根运行一个预设命令。禁止自动重试。',
-  exec: '在已开启信任且内容一致的 Hand 项目运行登录 shell。返回 job 和首段日志。断线查 jobs/wait，禁止重放。',
+  exec: '在已开启信任且内容一致的 Hand 项目运行登录 shell。测试、构建和 Git 在源电脑执行，不可用时报告，禁止回退镜像机。返回 job 和首段日志。断线查 jobs/wait，禁止重放。',
   wait: '按 job 查询，续读传上次 next 的两个偏移量。running 可继续等，more 表示还有日志。',
   cancel: '终止本镜像任务的指定命令进程组。',
   jobs: '列出本镜像任务近期 job、启动时间和状态，用于断线找回。'

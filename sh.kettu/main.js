@@ -6,7 +6,9 @@ let delay = 0
 let preference = Promise.resolve()
 let preferenceError = ''
 let catalog, report, preview, busy
-let assistant = '未检查'
+let ticket, probe, checking
+const upgrade = '旧助手缺少配对能力。请两端先从原来源更新并重载插件，再双击新版 RemoteHand.command 升级助手。'
+const launch = '双击包顶层 RemoteHand.command 启动本机助手，核对其输出的面板端口。'
 let warning = ''
 
 function apiPort(url) {
@@ -80,6 +82,7 @@ async function reconcile(version, status) {
   if (!same(previous, m)) await kettu.call('storage.set', 'managed', m)
   if (version !== generation) return
   if (active) return ['mapped', '已复用回环映射']
+  status.reopened = true
   const opened = await kettu.call('remote.forward.open', m)
   if (!matches(opened, m)) {
     await kettu.call('remote.forward.close', opened.id)
@@ -105,6 +108,7 @@ async function pump() {
       if (version !== generation) continue
       const [state, reason] = result
       delay = state === 'retry' ? Math.min(delay * 2 || 2000, 60000) : 0
+      if (state !== 'mapped' || last?.state !== 'mapped' || status.reopened) probe = null
       last = { ...status, state, reason, retryAt: delay ? Date.now() + delay : null }
       if (state === 'mapped' || state === 'retry') timer = setTimeout(startCheck, delay || interval)
       return last
@@ -129,7 +133,7 @@ function check() {
 
 function changed() {
   catalog = report = preview = null
-  assistant = '未检查'
+  ticket = probe = checking = null
   generation++
   delay = 0
   last = null
@@ -149,7 +153,20 @@ function manual(paused) {
   return changed()
 }
 
+let activityAt = 0
+function activity() {
+  const now = Date.now()
+  if (now >= activityAt && now - activityAt < 5000) return
+  activityAt = now
+  return check()
+}
 kettu.on('session.started', check)
+kettu.on('session.toolFinished', activity)
+kettu.on('session.turnEnded', activity)
+kettu.on('action.run', async () => {
+  await check()
+  return { open: { view: 'tunnels' } }
+})
 kettu.on('settings.changed', changed)
 exports.ensure_tunnel = (args = {}) => {
   if (Object.keys(args).length) throw Error('只允许检查本机配置，不接受参数')
@@ -157,7 +174,7 @@ exports.ensure_tunnel = (args = {}) => {
 }
 
 const modes = { persistent: '常驻镜像', isolated: '独立任务' }
-const roles = { hand: '源项目（Hand）', brain: '镜像端（Brain）' }
+const roles = { hand: '源电脑（Hand）', brain: '镜像电脑（Brain）' }
 const stale = '页面已过期，请返回首页重新读取授权项目'
 const tooLarge = '结果过大，无法完整显示。请在本机用 CLI 核对'
 const expired = '预览已过期或文件已变化，请重新检查差异'
@@ -182,15 +199,24 @@ function message(error) {
 async function credentials() {
   const url = await kettu.call('settings.get', 'apiUrl')
   const port = apiPort(url)
-  requirePanel(port, url ? '地址只允许 http://127.0.0.1:端口' : '未设置，请在插件设置填写 apiUrl 和 apiToken')
+  requirePanel(port, url ? '地址只允许 http://127.0.0.1:端口' : 'apiUrl 已留空，Kettu 不会授权。请在设置填 http://127.0.0.1:43803 或本机自定义面板地址')
   const token = await kettu.call('settings.secret', 'apiToken')
-  requirePanel(token && /^[a-f0-9]{64}$/.test(token), '请在插件设置填写本机 api.token 的完整内容')
+  requirePanel(token && /^[a-f0-9]{64}$/.test(token), '双击包顶层 RemoteHand.command 选角色并复制密钥，在插件设置的 apiToken 粘贴一次。已有配置选 s 复制。')
   return { port, token }
 }
 
 function assistantError(reason) {
+  if (/trusted execution disabled/.test(reason)) return '请在源电脑双击 RemoteHand.command，选 s 和项目编号，按需授权命令'
+  if (/approve-root/.test(reason)) return '请在源电脑双击 RemoteHand.command 选 s 重新授权该目录，或仅开通文件同步'
+  if (/recover first/.test(reason)) return '请刷新首页，在待完成配对中恢复已提交绑定，不要重复接入'
+  if (/already pending/.test(reason)) return '请刷新首页，先取消该项目之前的邀请'
+  if (/invitation/.test(reason)) return '邀请无效或已过期。核对两机时间，检查待完成配对后再申请新邀请'
+  if (/empty mirror|overlap|ambiguous|duplicate|canonical|git failed|ENOENT|key already/.test(reason))
+    return '请检查项目名和目录是否重复。源目录须为有提交的 Git 根，镜像请用独立空目录'
+  if (/reverse tunnel/.test(reason)) return '反向认证失败，请在对端打开远程助手，检查是否暂停、选对本机和端口'
+  if (/peer rejected|connection failed|^operation denied/.test(reason)) return '请核对两端助手是否已升级并启动、互选电脑、项目配对及系统时间'
   if (/too large|over \d+ MiB|larger than|too_large|过大/i.test(reason)) return tooLarge
-  if (/timeout|timed out|超时/i.test(reason)) return '助手请求超时'
+  if (/timeout|timed out|超时/i.test(reason)) return '助手请求超时，请检查两端助手与转发状态'
   if (/stale review|not ready/i.test(reason)) return expired
   if (/branch drift|branch history/.test(reason)) return '源项目分支已变化，请核对原分支'
   if (/project or operation denied|unknown task/.test(reason)) return '请核对项目授权和任务是否仍有效'
@@ -202,30 +228,46 @@ function assistantError(reason) {
 
 // 只由用户操作调用。宿主单次等待 30 秒，network.fetch 最多返回 256 KiB。
 async function request(body, version, started) {
-  const { state, mapping: m, computer } = await check()
+  const { state, mapping: m, computer, paused } = await check()
   const { port, token } = await credentials()
   const tunnels = await kettu.call('remote.forward.list')
   requirePanel(version === generation)
-  requirePanel(state === 'mapped', '请先选择在线电脑并连接隧道')
+  const local = ['list', 'invite', 'cancelInvite'].includes(body.op) ||
+    (catalog?.role === 'hand' && ['jobs', 'wait', 'cancel'].includes(body.op))
+  requirePanel(m && paused === false, '已暂停或状态未知，请先恢复自动连接')
+  requirePanel(local || state === 'mapped', '请先选择在线电脑并连接隧道')
   requirePanel(port !== m.localPort && port !== m.remotePort && !tunnels.some(t => t.localPort === port),
     '面板端口不能使用隧道或对端助手端口')
-  requirePanel(tunnels.some(t => matches(t, m)), '隧道已断开，未发送请求')
+  requirePanel(local || tunnels.some(t => matches(t, m)), '隧道已断开，未发送请求')
   if (body.op !== 'list') {
     requirePanel(catalog?.port === port && same(catalog.mapping, m))
   }
-  if (body.op === 'apply') requirePanel(Date.now() < preview.expires, expired)
-  const timeoutMs = Math.min(20000, 26000 - (Date.now() - started))
+  const url = 'http://127.0.0.1:' + port + '/v1'
+  // 新旧面板均对未认证请求返回固定拒绝。误填其他服务或隧道时不发送令牌。
+  const headers = { 'Content-Type': 'application/json' }
+  const test = await kettu.call('network.fetch', url, {
+    method: 'POST', timeoutMs: 2000, headers, body: '{}'
+  }).catch(() => null)
+  requirePanel(test?.status === 403 && test.body === '{"error":"denied"}', launch)
+  const current = await kettu.call('remote.forward.list')
+  requirePanel(version === generation && !current.some(t => t.localPort === port) &&
+    (local || current.some(t => matches(t, m))), '映射已变化，请刷新连接')
+  if (body.op === 'apply') requirePanel(preview && Date.now() < preview.expires, expired)
+  const timeoutMs = Math.min(body.op === 'probe' ? 6000 : 20000, 26000 - (Date.now() - started))
   requirePanel(timeoutMs >= 1000, '等待隧道超时，未发送请求')
-  const mutate = ['prepare', 'refresh', 'apply'].includes(body.op)
+  const mutate = ['prepare', 'refresh', 'apply', 'cancel'].includes(body.op)
+  const pairing = ['invite', 'join', 'recover', 'cancelInvite'].includes(body.op)
+  let received = false
   try {
-    const response = await kettu.call('network.fetch', 'http://127.0.0.1:' + port + '/v1', {
+    const response = await kettu.call('network.fetch', url, {
       method: 'POST', timeoutMs, body: JSON.stringify(body),
-      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }
+      headers: { ...headers, Authorization: 'Bearer ' + token }
     })
     requirePanel(version === generation, '请求期间配置已改变')
     requirePanel(response.status !== 403 && response.status !== 401, denied)
     requirePanel(response.body.length <= 256 * 1024, tooLarge)
     const result = JSON.parse(response.body)
+    received = response.status === 200 && !!result.error
     if (response.status !== 200 || result.error) throw new PanelError(assistantError(result.error))
     const value = result.value
     const invalid = '助手返回结果不完整'
@@ -233,7 +275,17 @@ async function request(body, version, started) {
     if (body.op === 'list') {
       requirePanel(value.version === '0.4.0' && ['brain', 'hand'].includes(value.role) &&
         Array.isArray(value.projects) && value.projects.every(validProject), '请核对本机助手版本和项目配置')
-      return { projects: value.projects, role: value.role, port, mapping: m, computer: computer || m.hostId.slice(0, 8) }
+      return { ...value, capabilities: Array.isArray(value.capabilities) ? value.capabilities : [],
+        port, mapping: m, computer: computer || m.hostId.slice(0, 8) || '尚未选择' }
+    }
+    if (pairing || body.op === 'probe') {
+      requirePanel(/^[a-zA-Z0-9_-]{1,64}$/.test(value.project) &&
+        (!body.project || body.project === value.project), invalid)
+      return value
+    }
+    if (['jobs', 'wait', 'cancel'].includes(body.op)) {
+      requirePanel(value.task === body.task && (body.op === 'jobs' ? Array.isArray(value.jobs) : value.job === body.job), invalid)
+      return value
     }
     if (body.op === 'prepare') {
       requirePanel(validTask(value) && value.mode === body.mode && value.path, invalid)
@@ -248,6 +300,10 @@ async function request(body, version, started) {
     return value
   } catch (error) {
     const reason = error instanceof PanelError ? error.message : assistantError(String(error))
+    if (pairing && !received && reason !== denied) {
+      warning = '配对结果未知。刷新首页核对项目、待完成配对和对端状态，勿重复提交。'
+      throw new PanelError(warning)
+    }
     if (mutate && reason !== expired && reason !== denied) {
       catalog = report = preview = null
       warning = body.project + ' · ' + reason + '。' + unknown
@@ -272,44 +328,120 @@ function relative(name) {
     name.split('/').every(part => part && part !== '.' && part !== '..')
 }
 
-async function home() {
-  const { paused, mapping: m, computer, reason, retryAt, state, failed } = await check()
-  let name = computer
-  if (!name && m?.hostId) {
-    const hosts = await kettu.call('remote.hosts.list').catch(() => [])
-    name = hosts.find(h => h.id === m.hostId && !h.isSelf)?.name?.slice(0, 64)
-  }
-  const selected = name || (m?.hostId ? '电脑 ' + m.hostId.slice(0, 8) : '未选择')
-  const wait = retryAt ? ' · ' + Math.max(1, Math.ceil((retryAt - Date.now()) / 1000)) + ' 秒后重试' : ''
-  const detail = failed ? (preferenceError ? '暂停状态未保存' : '操作失败，请核对权限') : reason
-  const rows = [warning, '对端电脑  ' + selected,
-    '隧道  ' + (paused ? '自动连接已暂停' : state === 'mapped' ? '已连接' : '未连接') +
-      (state === 'paused' ? '' : ' · ' + detail + wait)]
-  const actions = []
-  let configured = false
+const clock = time => [3600, 60, 1].map((d, i) =>
+  String(Math.floor(time / 1000 / d) % (i ? 60 : 24)).padStart(2, '0')).join(':') + ' UTC'
+const supported = op => catalog.capabilities.includes(op)
+const pairLabel = () => catalog.role === 'hand' ? '生成项目邀请' : '用邀请码接入'
+const pending = () => catalog.pendingInvites || catalog.pendingJoins || []
+const projectParams = p => ({ list: catalog.id, project: p.project })
+
+async function verify(send, p) {
+  const data = catalog
+  let text, ok = false
   try {
-    await credentials()
-    configured = true
-    rows.push('本机助手  ' + assistant)
+    const result = await send({ op: 'probe', project: p.project })
+    requirePanel(result.ok === true && result.roundTrip === true, '未完成双向认证，请检查反向隧道')
+    ok = true
+    text = '双向认证成功 · ' + (result.peerCapabilities?.includes('exec') ?
+      result.trustedExec ? '已信任命令' : '未开启可信命令' : '请升级对端助手以使用命令')
   } catch (error) {
-    rows.push('本机助手  ' + message(error))
+    ok = false
+    text = '未验证 · ' + message(error)
   }
+  requirePanel(catalog === data)
+  probe = { project: p.project, ok, text, at: Date.now() }
+  return text
+}
+
+function lastProbe(p) {
+  return probe?.project === p.project ? clock(probe.at) + ' · ' + probe.text : '尚未检查双向认证'
+}
+
+async function home() {
+  if (checking) return checking
+  const version = generation
+  checking = dashboard(version).finally(() => {
+    if (generation === version) checking = null
+  })
+  return checking
+}
+
+async function dashboard(version) {
+  const started = Date.now()
+  const send = body => request(body, version, started)
+  const { paused, mapping: m, computer, reason, retryAt, state, failed } = await check()
+  const hosts = await kettu.call('remote.hosts.list').catch(() => [])
+  const name = computer || hosts.find(h => h.id === m?.hostId && !h.isSelf)?.name?.slice(0, 64)
+  const wait = retryAt ? ' · ' + Math.max(1, Math.ceil((retryAt - Date.now()) / 1000)) + ' 秒后重试' : ''
+  let repair = false
+  const peer = '对端  ' + (name || m?.hostId?.slice(0, 8) || '未选择')
+  let connection = peer + ' · ' +
+    (paused ? '自动连接已暂停' : state === 'mapped' ? '仅已映射 · ' + reason :
+      (failed ? '检查转发权限和端口占用' : reason) + wait)
+  const rows = [warning]
+  const actions = []
   if (preferenceError) {
-    actions.push(button('close', '重新保存暂停状态', { primary: true, icon: 'lock' }))
+    actions.push(button('close', '重新保存暂停状态', { primary: true }))
   } else if (paused) {
     rows.push('恢复前不会自动连接或访问助手。')
     actions.push(button('connect', '连接并恢复自动', { primary: true, icon: 'play' }))
-  } else if (state === 'mapped' && configured) {
-    rows.push(catalog ? '已授权 ' + catalog.projects.length + ' 个项目，打开时重新读取。' : '先启动两端助手，再读取授权项目。')
-    actions.push(button('list', catalog ? '打开项目' : '检查助手并打开项目', { primary: true, icon: 'folder' }))
-  } else if (state === 'mapped') {
-    rows.push('两端启动助手，在插件设置中填写本机面板地址和令牌。')
-  } else if (state === 'retry') rows.push('请核对电脑在线状态和转发端口。')
-  const choose = !m?.hostId || !name
-  actions.push(link('hosts', choose ? '选择已配对电脑' : '切换电脑', undefined, { icon: 'globe', primary: choose && !actions.length }))
-  if (warning) actions.push(button('acknowledge', '已核对双端结果，清除提示', { icon: 'check' }))
-  actions.push(button('refresh', '刷新连接状态', { icon: 'reload', primary: !actions.some(a => a.primary) }))
+  } else if (!busy) {
+    let ready = false
+    try {
+      await readProjects(send, version)
+      ready = true
+    } catch (error) {
+      if (version === generation) catalog = null
+      rows.push('本机助手  ' + message(error))
+    }
+    requirePanel(version === generation)
+    if (ready) {
+      const hand = catalog.role === 'hand'
+      const params = { list: catalog.id }
+      const usable = supported(hand ? 'invite' : 'join')
+      const chosen = catalog.projects.filter(p => p.mode)
+      const p = chosen.length === 1 && chosen[0]
+      const stable = p && p.mode === 'persistent' && p.tasks.find(t => t.mode === 'persistent')
+      rows.unshift('本机 · ' + roles[catalog.role] + ' · 助手可用 ' + clock(Date.now()))
+      if (!usable) rows.push(upgrade)
+      else if (!supported('jobs')) rows.push('旧助手不支持命令记录。请从原来源重载后重启新版助手。')
+      if (!hosts.some(h => !h.isSelf)) rows.push('请先在 Kettu 配对另一台电脑，再选择对端。')
+      else if (state !== 'mapped') rows.push('请两端互选在线电脑，检查转发权限及端口。')
+      const mapped = state === 'mapped'
+      repair = !!name && !mapped
+      if (!name) actions.push(link('hosts', '选择已配对电脑'))
+      if (pending().length) {
+        rows.push(hand ? '等待镜像电脑接入，完成后刷新。' : '有未完成的接入，请核对源端后恢复绑定。')
+        actions.push(link('pending', hand ? '查看或取消邀请' : '恢复已提交绑定', params))
+      }
+      if (p) {
+        if (mapped && supported('probe') && (probe?.project !== p.project || Date.now() - probe.at >= 15000))
+          await verify(send, p)
+        if (mapped && supported('probe')) {
+          repair = !probe?.ok
+          if (!repair) connection = peer + ' · 已连接'
+        }
+        rows.push(p.project + ' · ' + lastProbe(p))
+        if (stable) {
+          const target = { ...projectParams(p), task: stable.task }
+          if (mapped && !repair) actions.push(button('pull.' + catalog.id, '刷新常驻镜像 · ' + p.project.slice(0, 40),
+            { icon: 'reload', confirm: '拉取 ' + p.project + ' 的安全变更？保留镜像编辑和双方冲突。' }))
+          actions.push(link('task', '复制路径与派发说明 · 检查差异', target))
+        } else actions.push(link('project', '打开 ' + p.project.slice(0, 50), projectParams(p)))
+      }
+      if (catalog.projects.length) actions.push(button('list', '全部项目与任务', { icon: 'folder' }))
+      else if (usable) rows.push(hand ? '选真实 Git 根，邀请镜像电脑。' : '请在源电脑生成一次性邀请。')
+      if (usable && (hand || mapped)) actions.push(link('pair', pairLabel(), params))
+    }
+  } else rows.push('操作进行中，请等待完成后刷新。')
+  if (!actions.some(a => a.id === 'hosts')) actions.push(link('hosts', name ? '切换电脑' : '选择已配对电脑'))
+  if (warning) actions.push(button('acknowledge', '已核对双端结果，清除提示'))
+  const refresh = button('refresh', '重新检查连接与助手', { icon: 'reload' })
+  if (repair || (actions[0].id === 'hosts' && (name || !catalog))) actions.unshift(refresh)
+  else actions.push(refresh)
+  actions[0].primary = true
   if (!paused && !preferenceError) actions.push(button('close', '关闭并暂停自动连接', { destructive: true, icon: 'lock' }))
+  rows.splice(1, 0, connection)
   return { text: rows.filter(Boolean).join('\n'), actions }
 }
 
@@ -317,7 +449,7 @@ async function computers() {
   const hosts = await kettu.call('remote.hosts.list')
   const { hostId } = await mapping()
   return {
-    rows: hosts.filter(h => !h.isSelf).map(h => ({
+    rows: hosts.filter(h => !h.isSelf).sort((a, b) => Number(b.online) - Number(a.online)).map(h => ({
       id: h.id, title: h.name || h.id, subtitle: h.id, icon: 'globe',
       badges: [badge(h.online ? '在线' : '离线', h.online ? 'success' : 'neutral')],
       actions: [button('choose', h.id === hostId ? '已选择' : '选择电脑', {
@@ -327,6 +459,141 @@ async function computers() {
     })),
     empty: { title: '没有可选电脑', description: '请先在 Kettu 中配对另一台电脑，再刷新列表。' }
   }
+}
+
+function plain(text) {
+  const fence = '`'.repeat((text.match(/`+/g) || []).reduce((n, s) => Math.max(n, s.length + 1), 3))
+  return fence + 'text\n' + text + '\n' + fence
+}
+
+const codePattern = /^RH1\.([\w-]{1,64})\.(\d{13})\.[\w-]{44}\.[\w-]{43}$/
+function pairForm(params) {
+  requirePanel(catalog && params.list === catalog.id)
+  const hand = catalog.role === 'hand'
+  const root = catalog.approvedRoot || ''
+  const allow = catalog.approvedExec === true && catalog.approvalExpiresAt > Date.now()
+  requirePanel(supported(hand ? 'invite' : 'join'), upgrade)
+  requirePanel(root.length <= 2000, tooLarge)
+  const fields = hand ? [
+    { key: 'root', type: 'text', label: '源电脑 · 真实 Git 根目录', required: true, value: root,
+      maxLength: 2000, description: '绝对路径或 ~/，配对方可读取项目并写回文件。只邀请可信电脑。' },
+    { key: 'project', type: 'text', label: '项目名（留空取目录名）', value: '', maxLength: 64 },
+    { key: 'access', type: 'choice', label: '配对权限', value: allow ? 'exec' : 'files',
+      options: [{ value: 'files', label: '文件同步' }, ...(allow ? [{ value: 'exec', label: '文件同步和可信命令' }] : [])],
+      description: allow ? '仅限本机刚授权的目录。配对方可用本机账户执行任意命令，无需逐条确认，权限不限于项目文件。' :
+        '要同时允许命令，请双击 RemoteHand.command 选 s，输入根目录并授权，再刷新首页。' }
+  ] : [
+    { key: 'invite', type: 'text', label: '镜像电脑 · 粘贴一次性邀请码', value: '', required: true, maxLength: 200,
+      description: '输入可见。仅在这里粘贴，勿发聊天。确认来自所选源电脑，接入后清空剪贴板。' },
+    { key: 'root', type: 'text', label: '镜像目录（可留空）', value: '', maxLength: 2000,
+      placeholder: '~/Mirrors/<项目名>/main', description: '使用独立空目录。配对后默认常驻镜像，可另建独立任务。' }
+  ]
+  return { scope: [roles[catalog.role], catalog.computer], fields,
+    submit: button(hand ? 'invite' : 'join', pairLabel(), { confirm: hand ?
+      '确认所选目录和权限？持码方可在五分钟内配对一次，配对授权长期有效。' : '确认与所选源电脑建立长期项目绑定？' }) }
+}
+
+function waiting(params) {
+  requirePanel(catalog && params.list === catalog.id)
+  const hand = catalog.role === 'hand'
+  return { rows: pending().map(item => {
+    const show = ticket?.project === item.project && ticket.expiresAt === item.expiresAt
+    return { id: item.id || item.project, title: item.project, subtitle: item.root,
+      badges: [badge(hand ? '到期 ' + clock(item.expiresAt) : '等待恢复')],
+      actions: [...(show ? [link('ticket', '查看邀请码', params)] : []),
+        button(hand ? 'cancelInvite' : 'recover', hand ? '取消邀请' : '恢复绑定', {
+          destructive: hand, confirm: (hand ? '仅撤销未使用的邀请？' : '仅核实源端已提交的密钥并完成本机绑定，不会重新发送邀请。') + item.project
+        })] }
+  }), empty: { title: '没有待完成配对' } }
+}
+
+async function pairAction({ view, action, row, params, values }, send, version) {
+  requirePanel(catalog && params.list === catalog.id && supported(action))
+  const hand = catalog.role === 'hand'
+  let result
+  if (view === 'pair') {
+    const root = values.root.trim()
+    requirePanel(!root.includes('RH1.'), '请核对目录')
+    if (hand) {
+      requirePanel(action === 'invite' && root && /^[\w-]{0,64}$/.test(values.project), '请核对目录及英文项目名')
+      const trustedExec = values.access === 'exec'
+      requirePanel(!trustedExec || (catalog.approvedExec && root === catalog.approvedRoot &&
+        catalog.approvalExpiresAt > Date.now()), '命令仅限刚授权的源目录，请重新授权或选择文件同步')
+      const value = await send({ op: action, project: values.project, root, trustedExec })
+      const match = codePattern.exec(value.invite)
+      requirePanel(match && match[1] === value.project && Number(match[2]) === value.expiresAt)
+      ticket = value
+      return { open: { view: 'ticket', params: { list: catalog.id } } }
+    }
+    const invite = values.invite.trim()
+    const match = codePattern.exec(invite)
+    requirePanel(action === 'join' && match && Number(match[2]) > Date.now(), '邀请码格式错误或已过期，请核对两端时间和完整内容')
+    result = await send({ op: action, invite, root })
+    requirePanel(result.project === match[1])
+  } else {
+    const item = pending().find(i => (i.id || i.project) === row)
+    requirePanel(item && action === (hand ? 'cancelInvite' : 'recover'))
+    result = await send({ op: action, project: item.project, ...(hand ? {} : { id: item.id }) })
+    if (hand && ticket?.project === item.project) ticket = null
+  }
+  if (hand) return { open: { view: 'tunnels' }, notice: '邀请已取消' }
+  try {
+    await readProjects(send, version)
+    const p = catalog.projects.find(p => p.project === result.project)
+    requirePanel(p)
+    return { open: { view: 'project', params: projectParams(p) }, notice: '已配对，准备常驻镜像即可开始' }
+  } catch {
+    return { open: { view: 'tunnels' }, notice: '绑定已完成，请刷新项目列表，勿重复接入' }
+  }
+}
+
+function commandStatus(r) {
+  if (r.status === 'exited') return r.exit === 0 ? '成功' : '失败 · ' + (r.signal || '退出码 ' + r.exit)
+  return ({ running: '运行中', cancelled: '已取消', timeout: '超时', failed: '启动或执行失败' })[r.status] || '结果未知'
+}
+
+function age(started) {
+  const seconds = Math.max(0, Math.floor((Date.now() - started) / 1000))
+  return (seconds < 60 ? seconds + ' 秒' : seconds < 3600 ? Math.floor(seconds / 60) + ' 分钟' :
+    Math.floor(seconds / 3600) + ' 小时') + '前启动'
+}
+
+async function commandView(view, params, p, t) {
+  const version = generation
+  const body = { project: p.project, task: t.task }
+  const scope = [p.project, taskName(t)]
+  requirePanel(supported('jobs'), upgrade)
+  if (view === 'jobs') {
+    const { jobs } = await request({ op: 'jobs', ...body }, version, Date.now())
+    return { scope, actions: [button('update', '更新记录')], rows: jobs.slice(0, 200).map(j => ({
+      id: j.job, title: commandStatus(j) + ' · ' + age(j.started), subtitle: j.job,
+      actions: [link('job', '结果与取消', { ...params, job: j.job })]
+    })), empty: { title: '当前任务暂无命令' } }
+  }
+  const job = params.job
+  const r = await request({ op: 'wait', ...body, job }, version, Date.now())
+  const actions = [button('update', '更新结果')]
+  t.cancel = null
+  if (r.status === 'running') {
+    const id = 'cancel.' + await nonce()
+    t.cancel = { id, job }
+    actions.push(button(id, '取消运行中的命令', { destructive: true,
+      confirm: '终止源电脑上 ' + p.project + ' 的命令进程组？已产生的文件变更会保留。\n' + job }))
+  }
+  let clipped = r.truncated || r.more
+  const log = key => {
+    const value = r[key]
+    const tail = r[key + 'Tail']
+    if (!tail && value.length <= 4000) return value
+    clipped = true
+    return value.slice(0, 1800) + '\n… 中间省略 …\n' + (tail || value).slice(-2200)
+  }
+  const output = ('stdout\n' + log('stdout') + '\nstderr\n' + log('stderr'))
+    .replace(/[\x00-\x08\x0b-\x1f\u202a-\u202e\u2066-\u2069]/g, '').replace(/`{3}/g, '``\u200b`')
+  return { scope, title: commandStatus(r) + ' · ' + age(r.started), fields: [field('job', job)],
+    subtitle: r.status === 'unknown' ? '无法确认结果，请人工核查源电脑。' :
+      clipped ? '日志已截取首尾。用 hand_wait 分页查看保留内容，超限部分仅保留尾部。' : '当前已捕获输出',
+    body: plain(output), actions }
 }
 
 function projectFor(params) {
@@ -352,7 +619,9 @@ function projects(params) {
     rows: items.map(p => ({
       id: p.project, title: p.project, subtitle: p.root, mono: true, icon: 'folder',
       badges: [badge(p.mode ? '默认' + modes[p.mode] : '未绑定', p.mode ? 'info' : 'neutral')],
-      actions: [link('project', '管理项目', { list: catalog.id, project: p.project })]
+      actions: [link('project', '管理项目', projectParams(p)),
+        ...(p.mode ? p.tasks.filter(t => t.mode === 'persistent').slice(0, 1).map(t =>
+          link('task', '常驻路径与刷新', { ...projectParams(p), task: t.task })) : [])]
     })),
     empty: { title: all ? '助手没有授权项目' : '还没有绑定项目',
       description: all ? '请先在助手端授权，再返回首页读取。' : '在授权列表中选择项目和镜像模式。' },
@@ -380,10 +649,15 @@ function projectView(p, params) {
     actions.push(button('persistent', '绑定常驻镜像（推荐）', { primary: true, icon: 'folder' }),
       button('isolated', '绑定独立任务', { icon: 'branch' }))
   }
+  if (supported('probe')) actions.push(button('probe', '检查双向认证与命令权限'))
+  const stable = p.mode && p.tasks.find(t => t.mode === 'persistent')
+  if (stable) actions.push(link('task', '打开常驻路径与刷新', { ...params, task: stable.task }))
   return {
     title: p.project, icon: 'folder', badges: [badge(p.mode ? '默认' + modes[p.mode] : '未绑定')],
     subtitle: '常驻镜像复用固定目录，适合日常接续。独立任务每次从源项目新建，适合委派。两种模式可同时使用。',
-    fields: [field('本机 · ' + roles[catalog.role], p.root), field('对端电脑', catalog.computer || '已配对电脑')],
+    fields: [field('本机 · ' + roles[catalog.role], p.root), field('对端电脑', catalog.computer),
+      field('项目认证', supported('probe') ? lastProbe(p) : upgrade),
+      ...(catalog.role === 'hand' ? [field('命令权限', p.trustedExec ? '已允许在本机执行任意命令' : '未开启 · 双击 RemoteHand.command 选 s 和项目编号授权')] : [])],
     actions
   }
 }
@@ -405,21 +679,24 @@ function tasksView(p, params) {
   }
 }
 
-function taskView(p, t) {
+function taskView(p, t, params) {
   const stable = t.mode === 'persistent'
   const local = catalog.role === 'brain'
   const actions = [button('status', '检查差异', { icon: 'list', primary: !stable })]
   if (stable) actions.unshift(button('pull', '刷新常驻镜像', {
     primary: true, icon: 'reload', destructive: true, confirm: '从源项目拉取安全变更到 ' + p.project + '？保留镜像编辑和冲突。'
   }))
+  if (supported('jobs')) actions.push(link('jobs', '命令记录与取消', params))
   requirePanel(!t.path || t.path.length <= 500, tooLarge)
   requirePanel(!t.path || (t.path.startsWith('/') && !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(t.path)),
     '路径无法安全显示，请在镜像端核对')
   return {
+    body: t.path ? '镜像电脑路径（使用前在镜像电脑核实）\n\n' + plain(t.path) +
+      '\n\n派发说明\n\n' + plain('在此镜像编辑，先 hand_status，按已授权范围审阅写回。测试、构建、Git 用 hand_exec 在源电脑执行。命令不可用时报告，禁止回退在镜像机运行。') : undefined,
     title: taskName(t), scope: [p.project, roles[catalog.role]], icon: stable ? 'folder' : 'branch',
     fields: [field('完整任务 ID', t.task), field(local ? '本机镜像路径' : '远端镜像路径（仅供核对）', t.path || '请在镜像端核对路径'),
-      field('源项目（Hand）', local ? catalog.computer : '本机'),
-      field('镜像端（Brain）', local ? '本机' : catalog.computer)],
+      field('源电脑（Hand）', local ? catalog.computer : '本机'),
+      field('镜像电脑（Brain）', local ? '本机' : catalog.computer)],
     subtitle: stable ? (t.reused ? '已复用，尚未拉取。' : '') +
       '接续前先刷新。在镜像端按原路径用本地模式开普通会话，无需再建工作树。' :
       '委派时核对镜像端路径，作为项目目录直接打开，不再创建工作树。',
@@ -525,52 +802,71 @@ kettu.on('view.data', async ({ view, params = {} }) => {
   try {
     if (view === 'tunnels') return await home()
     if (view === 'hosts') return await computers()
+    if (view === 'pair') return pairForm(params)
+    if (view === 'pending') return waiting(params)
+    if (view === 'ticket') {
+      requirePanel(catalog && params.list === catalog.id && ticket && Date.now() < ticket.expiresAt)
+      return { title: ticket.project, subtitle: '仅向可信镜像电脑安全传递。五分钟内限用一次，勿发聊天，使用后清空剪贴板。',
+        body: plain(ticket.invite), fields: [field('到期', clock(ticket.expiresAt))],
+        actions: [link('tunnels', '返回首页核对配对或取消邀请')] }
+    }
     if (view === 'projects') return projects(params)
     const p = projectFor(params)
     if (view === 'project') return projectView(p, params)
     if (view === 'tasks') return tasksView(p, params)
     const t = taskFor(p, params)
-    if (view === 'task') return taskView(p, t)
+    if (view === 'task') return taskView(p, t, params)
+    if (view === 'jobs' || view === 'job') return await commandView(view, params, p, t)
     if (view === 'changes') return changesView(params, t)
     if (view === 'preview') return await previewView(params)
     throw new PanelError('未知视图')
   } catch (error) {
-    if (!(error instanceof PanelError) || error.message !== stale) throw Error(message(error))
+    if (view === 'pair') throw Error(message(error))
+    const hint = message(error)
     const actions = [link('tunnels', '返回远程助手', undefined, { icon: 'reload' })]
-    return ['projects', 'tasks', 'changes'].includes(view)
-      ? { rows: [], empty: { title: stale }, actions }
-      : { title: '页面已过期', subtitle: stale, actions }
+    return ['projects', 'tasks', 'changes', 'jobs', 'pending', 'hosts'].includes(view)
+      ? { rows: [], empty: { title: hint }, actions }
+      : { title: '请重新检查', subtitle: hint, actions }
   }
 })
 
-async function readProjects(send) {
-  catalog = report = preview = null
+async function readProjects(send, version) {
   const data = await send({ op: 'list' })
   const saved = await kettu.call('storage.get', 'bindings')
   const scope = JSON.stringify([data.mapping.hostId, data.port, data.role])
-  const bindings = saved?.scope === scope ? saved.items : []
+  const bindings = saved?.scope === scope ? saved.items : saved?.others?.[scope] || []
   for (const p of data.projects) {
-    p.mode = bindings.find(b => b.project === p.project)?.mode
+    const item = bindings.find(b => b.project === p.project)
+    p.mode = item ? item.mode : p.paired === true ? 'persistent' : undefined
   }
-  catalog = { ...data, id: await nonce(), scope }
-  assistant = '上次检查成功 · ' + roles[data.role]
+  const id = await nonce()
+  requirePanel(version === generation)
+  if (ticket && !data.pendingInvites?.some(i => i.project === ticket.project && i.expiresAt === ticket.expiresAt)) ticket = null
+  catalog = { ...data, id, scope }
+  report = preview = null
   return { open: { view: 'projects', params: {
-    list: catalog.id, show: data.projects.some(p => p.mode) ? 'bound' : 'all'
+    list: id, show: data.projects.some(p => p.mode) ? 'bound' : 'all'
   } } }
 }
 
 async function bind(p, action) {
-  const items = catalog.projects.filter(item => item !== p && item.mode)
+  const items = catalog.projects.filter(item => item !== p && (item.mode || item.paired))
     .map(({ project, mode }) => ({ project, mode }))
   const mode = action === 'unbind' ? undefined : action
-  if (mode) items.push({ project: p.project, mode })
-  await kettu.call('storage.set', 'bindings', { scope: catalog.scope, items })
+  if (mode || p.paired) items.push({ project: p.project, mode })
+  const { scope } = catalog
+  const previous = await kettu.call('storage.get', 'bindings')
+  const others = previous?.others || {}
+  if (previous?.scope && previous.scope !== scope) others[previous.scope] = previous.items
+  delete others[scope]
+  await kettu.call('storage.set', 'bindings', { scope, items, others })
   p.mode = mode
   report = preview = null
   return { notice: mode ? '已绑定为' + modes[mode] : '已解除面板绑定' }
 }
 
-async function operate({ view, action, row, params = {} }) {
+async function operate(input) {
+  let { view, action, row, params = {} } = input
   const version = generation
   const started = Date.now()
   const send = body => request(body, version, started)
@@ -584,22 +880,25 @@ async function operate({ view, action, row, params = {} }) {
     const legacy = (await kettu.call('settings.get', 'host')).trim()
     await kettu.call('storage.set', 'computer', { id: row, legacy })
     const result = await changed()
-    return { notice: '已选择电脑 · ' + result.reason }
+    return { open: { view: 'tunnels' }, notice: result.failed ? '已保存电脑，请核对转发权限和端口' : '已选择电脑 · ' + result.reason }
   }
-  if (view === 'tunnels' && action === 'list') {
-    try {
-      const result = await readProjects(send)
-      requirePanel(version === generation)
-      return result
-    } catch (error) {
-      catalog = null
-      assistant = message(error)
-      throw error
-    }
+  if (view === 'tunnels' && action === 'list') return readProjects(send, version)
+  if (view === 'pair' || view === 'pending') return pairAction(input, send, version)
+  if (view === 'tunnels' && catalog && action === 'pull.' + catalog.id) {
+    const chosen = catalog.projects.filter(p => p.mode)
+    requirePanel(chosen.length === 1 && chosen[0].mode === 'persistent')
+    const p = chosen[0]
+    params = { ...projectParams(p), task: p.tasks.find(t => t.mode === 'persistent')?.task }
+    view = 'task'
+    action = 'pull'
   }
   const p = projectFor(params)
   const project = p.project
   if (view === 'project') {
+    if (action === 'probe' && supported('probe')) {
+      const text = await verify(send, p)
+      return probe.ok ? { notice: text } : { error: text }
+    }
     if (['persistent', 'isolated', 'unbind'].includes(action)) return bind(p, action)
     const mode = action === 'prepare.persistent' ? 'persistent' : action === 'prepare.isolated' ? 'isolated' : null
     requirePanel(p.mode && mode)
@@ -610,6 +909,13 @@ async function operate({ view, action, row, params = {} }) {
   }
   const t = taskFor(p, params)
   const task = t.task
+  if (['job', 'jobs'].includes(view) && action === 'update') return {}
+  if (view === 'job') {
+    requirePanel(t.cancel && t.cancel.id === action && t.cancel.job === params.job)
+    t.cancel = null
+    const result = await send({ op: 'cancel', project, task, job: params.job })
+    return { notice: '命令状态 · ' + commandStatus(result) }
+  }
   if (['task', 'changes', 'preview'].includes(view) && (action === 'status' ||
       (view === 'task' && action === 'pull' && t.mode === 'persistent'))) {
     report = preview = null
@@ -636,7 +942,7 @@ async function operate({ view, action, row, params = {} }) {
     const body = patchBody(c.patch || '无可显示的镜像补丁')
     requirePanel(c.state !== 'ready' || (typeof result.review === 'string' && result.review.trim() &&
       typeof c.patch === 'string' && completePatch(name, c.patch)), '补丁不完整或路径不符，禁止写回。请用 CLI 核对')
-    const prompt = '将预览的文件写回源项目（Hand）？\n' + project + '\n' + name
+    const prompt = '将预览的文件写回源电脑（Hand）？\n' + project + '\n' + name
     requirePanel(c.state !== 'ready' || prompt.length <= 300, tooLarge)
     preview = { id, project, task, name, prompt, state: c.state, body,
       review: result.review, expires: started + 300000 }
@@ -662,6 +968,7 @@ kettu.on('view.action', async input => {
   // 暂停不等待助手。其余动作串行拒绝重复点击，不排队重放。
   if (view === 'tunnels') {
     if (action === 'refresh') {
+      probe = null
       await check()
       return { notice: '已刷新' }
     }
@@ -670,7 +977,7 @@ kettu.on('view.action', async input => {
       return state === 'mapped' || state === 'paused' ? { notice: reason } : { error: reason }
     }
   }
-  if (busy) return { error: '面板操作进行中，请先等待结果' }
+  if (busy || checking) return { error: '面板操作进行中，请先等待结果' }
   busy = true
   try {
     return await operate(input)

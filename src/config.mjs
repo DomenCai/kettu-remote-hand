@@ -65,7 +65,7 @@ export function validate(raw, creating = false) {
     dirs.push(dir)
     return dir
   }
-  const configs = projects.map(({ project, root, controller, commands, legacy, trustedExec }) => {
+  const configs = projects.map(({ project, root, controller, commands, legacy, paired, trustedExec }) => {
     check(trustedExec === undefined || (role === 'hand' && typeof trustedExec === 'boolean'), 'invalid trustedExec')
     check(id(project) && !names.has(project.toLowerCase()), 'invalid or duplicate project')
     names.add(project.toLowerCase())
@@ -83,7 +83,7 @@ export function validate(raw, creating = false) {
       check(key.length === 32 && !keys.has(key.toString('hex')), 'expected unique 32-byte project key')
       keys.add(key.toString('hex'))
     }
-    return { project, role, root, controller, commands, trustedExec, tasks, key, keyFile, home: rootHome }
+    return { project, role, root, controller, commands, paired, trustedExec, tasks, key, keyFile, home: rootHome }
   })
   let token
   if (apiPort && !creating) {

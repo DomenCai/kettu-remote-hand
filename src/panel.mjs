@@ -1,7 +1,8 @@
 import http from 'node:http'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { check } from './files.mjs'
-import { tasks } from './state.mjs'
+import { load, taskId, tasks } from './state.mjs'
+import { jobRequest } from './jobs.mjs'
 import { dispatch, fields } from './project.mjs'
 
 export const version = '0.4.0'
@@ -14,10 +15,17 @@ export function panel(config, peer, body, answer, pairing) {
     if (op === 'list') {
       check(Object.keys(message).length === 1)
       return { role: config.role, version, ...pairing.summary(), projects: config.projects.map(c =>
-        ({ project: c.project, root: c.root, trustedExec: c.trustedExec, tasks: tasks(c) })) }
+        ({ project: c.project, root: c.root, paired: c.paired, trustedExec: c.trustedExec, tasks: tasks(c) })) }
     }
     if (['invite', 'join', 'probe', 'cancelInvite', 'recover'].includes(op)) return pairing.call(message)
     const c = config.projects.find(c => c.project === project)
+    if (c && ['jobs', 'wait', 'cancel'].includes(op)) {
+      const keys = op === 'jobs' ? ['task'] : ['task', 'job']
+      check(Object.keys(args).length === keys.length && keys.every(k => Object.hasOwn(args, k)), 'invalid arguments')
+      load(c, taskId(args.task))
+      const request = { op, ...args }
+      return c.role === 'hand' ? jobRequest(c, request) : peer(c, request)
+    }
     check(c && ['prepare', 'status', 'diff', 'refresh', 'apply'].includes(op), 'project or operation denied')
     const keys = fields[op]
     check(Object.keys(args).length === keys.length && keys.every(k => Object.hasOwn(args, k)), 'invalid arguments')

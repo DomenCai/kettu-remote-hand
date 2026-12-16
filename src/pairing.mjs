@@ -6,7 +6,7 @@ import { file, home, readConfig, secret, validate } from './config.mjs'
 import { check, hash, revision } from './files.mjs'
 import { initialize, saveJSON } from './state.mjs'
 
-const capabilities = role => ['probe', 'trustedExec', 'exec',
+const capabilities = role => ['probe', 'trustedExec', 'exec', 'jobs',
   ...(role === 'hand' ? ['invite', 'cancelInvite'] : ['join', 'recover'])]
 const random = () => randomBytes(32).toString('base64url')
 const exists = name => fs.lstatSync(name, { throwIfNoEntry: false })
@@ -57,7 +57,7 @@ export function pairing(config, routing, peer) {
   let joining = false
 
   function commit(entry, key) {
-    const { data, c } = candidate(config, entry)
+    const { data, c } = candidate(config, { ...entry, paired: true })
     initialize(c)
     fs.writeFileSync(c.keyFile, key, { mode: 0o600, flag: 'wx' })
     try {

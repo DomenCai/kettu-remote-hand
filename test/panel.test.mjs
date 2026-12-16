@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import vm from 'node:vm'
 import fs from 'node:fs'
 import { patch } from '../src/files.mjs'
-import { fixture } from './assistants.mjs'
+import { fixture, pair } from './assistants.mjs'
 import { panelFlow } from './panel-flow.mjs'
 
 const json = name => JSON.parse(fs.readFileSync(name, 'utf8'))
@@ -90,7 +90,7 @@ function sandbox() {
     },
     idle: () => assert.equal(timers.size, 0),
     ensure: (args = {}) => api.ensure_tunnel(args),
-    event: () => handlers['session.started']({}),
+    event: (name = 'session.started') => handlers[name]({}),
     set(key, value) {
       settings[key] = value
       return handlers['settings.changed']({ key, value })
@@ -111,7 +111,7 @@ test('清单、加载即连接、事件和工具并发复用，定时检测断�
   assert.match(plugin.$schema, /1\.1\.0\/plugin\.schema/)
   assert.match(json('mcp.json').$schema, /1\.1\.0\/mcp\.schema/)
   assert.deepEqual(ext.permissions, ['remote.hosts', 'remote.forward', 'sessions.summary', 'tools', 'network.custom'])
-  assert.deepEqual(ext.events, ['session.started'])
+  assert.deepEqual(ext.events, ['session.started', 'session.turnEnded', 'session.toolFinished'])
   assert.equal(ext.views[0].pane, true)
   assert.equal(ext.tools[0].name, 'ensure_tunnel')
   assert.deepEqual(ext.tools[0].inputSchema, { type: 'object', properties: {}, additionalProperties: false })
@@ -123,8 +123,8 @@ test('清单、加载即连接、事件和工具并发复用，定时检测断�
   const [result, , panel] = await Promise.all([s.ensure(), s.event(), s.panel(), s.action('refresh')])
   assert.equal(result.state, 'mapped')
   assert.equal(result.assistantChecked, false)
-  assert.match(panel.text, /隧道 +已连接.*复用/)
-  assert.match(panel.text, /两端启动助手/)
+  assert.match(panel.text, /仅已映射.*复用/)
+  assert.match(panel.text, /RemoteHand.command/)
   assert.ok(panel.actions.some(a => a.open?.view === 'hosts'))
   assert.throws(() => s.ensure({ hostId: 'book' }), /不接受参数/)
   assert.equal(s.opens().length, 1)
@@ -292,6 +292,7 @@ function configured() {
   const projects = [{ project: 'demo', root: '/fake/demo', tasks: [] }]
   s.list = { role: 'hand', version: '0.4.0', projects }
   s.fetch = async (endpoint, init) => {
+    if (!init.headers.Authorization) return { status: 403, body: '{"error":"denied"}' }
     const body = JSON.parse(init.body)
     s.requests.push(body)
     assert.equal(endpoint, url + '/v1')
@@ -366,7 +367,6 @@ test('可选离线电脑，排除自身，旧设置与选择均可用，换电�
 test('设置、唤醒和隧道重连不请求助手，拒绝非回环、路径、缺失密钥及其他转发端口', async () => {
   const s = configured()
   await s.event()
-  await s.panel()
   await s.tick(15000)
   for (const bad of ['', 'https://example.com', 'http://localhost:43803', url + '@example.com',
     url + '/other', url + '?x', url + '#x', url + '\n', 'http://127.0.0.1:65536',
@@ -575,7 +575,7 @@ test('面板经真实 HTTP 驱动双端镜像，拒绝过期预览、跨项目�
     const body = await response.text()
     assert.ok(!body.includes(pair.settings.apiToken))
     assert.ok(Buffer.byteLength(body) <= 256 * 1024)
-    if (loseResponse) throw Error('Timed out')
+    if (loseResponse && init.headers.Authorization) throw Error('Timed out')
     return { status: response.status, body }
   }
   s.activate()
@@ -613,8 +613,9 @@ test('首页按电脑和助手状态给出主操作，镜像端明确来源和�
   assert.equal(primary(await s.panel()), 'list')
   s.list.role = 'brain'
   const { task } = await prepared(s)
-  assert.match((await s.panel()).text, /镜像端（Brain）/)
-  const detail = await s.data(task)
+  const dashboard = await s.panel()
+  assert.match(dashboard.text, /镜像电脑（Brain）/)
+  const detail = await s.data(dashboard.actions.find(a => a.id === 'task').open)
   assert.equal(detail.fields.find(f => f.label.includes('Hand')).value, 'Mac mini')
   assert.match(detail.fields[1].label, /本机/)
   await s.action('close')
@@ -638,4 +639,154 @@ test('过期预览隐藏补丁并支持重新检查，历史列表不复用旧�
   const stale = await s.data({ view: 'changes', params: entry.params })
   assert.equal(stale.rows.length, 0)
   assert.equal(stale.actions[0].id, 'status')
+})
+
+test('新装默认地址、旧助手、显式空地址、错误端口和认证提示', async () => {
+  const s = sandbox()
+  assert.equal(s.settings.apiUrl, url)
+  s.settings.host = ''
+  s.activate()
+  assert.match((await s.panel()).text, /RemoteHand.command.*apiToken/)
+  assert.equal((await s.event('action.run')).open.view, 'tunnels')
+  await s.set('apiToken', secret)
+  let auth = false
+  s.fetch = async (_, init) => {
+    if (init.headers.Authorization) auth = true
+    return { status: 403, body: '' }
+  }
+  await s.set('apiUrl', '')
+  assert.match((await s.panel()).text, /留空.*43803/)
+  await s.set('apiUrl', url)
+  assert.match((await s.panel()).text, /启动本机助手/)
+  assert.equal(auth, false)
+  s.fetch = async () => ({ status: 403, body: '{"error":"denied"}' })
+  assert.match((await s.panel()).text, /拒绝认证/)
+  const old = configured()
+  const dashboard = await old.panel()
+  assert.match(dashboard.text, /旧助手.*重载/)
+  assert.ok(!dashboard.actions.some(a => a.id === 'pair'))
+  assert.equal(s.opens().length, 0)
+  const before = s.calls.length
+  await s.event('session.toolFinished')
+  const after = s.calls.length
+  assert.ok(after > before)
+  await s.event('session.turnEnded')
+  assert.equal(s.calls.length, after)
+})
+
+test('真实面板双机新装、本机邀请、提交中断恢复、认证和常驻路径', async t => {
+  const { hand, brain, repo, forward, reverse } = await pair(t)
+  const root = repo('demo')
+  const side = async assistant => {
+    assistant.start()
+    const s = sandbox()
+    s.settings.host = ''
+    s.settings.apiToken = assistant.token()
+    s.settings.apiUrl = 'http://127.0.0.1:' + assistant.api
+    s.fetch = async (url, init) => {
+      assert.equal(url, s.settings.apiUrl + '/v1')
+      const r = await fetch(url, { ...init, headers: { ...init.headers, Connection: 'close' } })
+      return { status: r.status, body: await r.text() }
+    }
+    s.activate()
+    return s
+  }
+  const h = await side(hand), b = await side(brain)
+  const open = (view, id) => view.actions.find(a => a.id === id).open
+  const send = async () => {
+    const entry = open(await h.panel(), 'pair')
+    const form = await h.data(entry)
+    assert.equal(form.fields[0].value, root)
+    const values = Object.fromEntries(form.fields.map(f => [f.key, f.value]))
+    assert.equal(values.access, 'exec')
+    const result = await h.act({ ...entry, values }, 'invite')
+    assert.ok(result.open, result.error)
+    const invite = (await h.data(result.open)).body.split('\n')[1]
+    assert.ok(invite.startsWith('RH1.'))
+    assert.ok(!JSON.stringify([result, h.calls, h.storage]).includes(invite))
+    return invite
+  }
+  hand.setup('--approve-root', root)
+  await send()
+  assert.equal(h.opens().length, 0)
+  const pending = open(await h.panel(), 'pending')
+  assert.ok((await h.act(pending, 'cancelInvite', 'demo')).open)
+  for (const s of [h, b]) await s.act(hosts, 'choose', 'mini')
+  const invite = await send()
+  const form = open(await b.panel(), 'pair')
+  assert.equal((await b.data(form)).fields[1].value, '')
+  forward.drop = true
+  const failed = await b.act({ ...form, values: { invite, root: '' } }, 'join')
+  assert.match(failed.error, /恢复/)
+  assert.ok(!JSON.stringify([failed, b.calls, b.storage]).includes(invite))
+  const recover = open(await b.panel(), 'pending')
+  const row = (await b.data(recover)).rows[0]
+  const result = await b.act(recover, 'recover', row.id)
+  assert.ok(result.open, result.error)
+  const project = await b.data(result.open)
+  assert.equal(project.actions.find(a => a.primary).id, 'prepare.persistent')
+  assert.match(project.fields[0].value, /Mirrors\/demo\/main$/)
+  const prepared = await b.act(result.open, 'prepare.persistent')
+  assert.ok(prepared.open, prepared.error)
+  const dashboard = await b.panel()
+  assert.match(dashboard.text, /双向认证成功.*已信任命令/)
+  assert.doesNotMatch(dashboard.text, /仅已映射/)
+  const task = open(dashboard, 'task')
+  const detail = await b.data(task)
+  assert.match(detail.body, /Mirrors\/demo\/main[\s\S]*hand_status.*hand_exec.*禁止回退/)
+  assert.equal((await b.data(open(detail, 'jobs'))).rows.length, 0)
+  const primary = d => d.actions.find(a => a.primary).id
+  assert.match(primary(dashboard), /^pull\./)
+  assert.equal((await b.action(primary(dashboard))).open.view, 'changes')
+  reverse.drop = true
+  await b.action('refresh')
+  const broken = await b.panel()
+  assert.match(broken.text, /反向认证失败/)
+  assert.equal(primary(broken), 'refresh')
+  await b.action('refresh')
+  assert.match((await b.panel()).text, /双向认证成功/)
+  assert.match((await h.panel()).text, /双向认证成功/)
+  await b.action('close')
+  b.activate()
+  assert.equal(primary(await b.panel()), 'connect')
+  await b.action('connect')
+  assert.match(primary(await b.panel()), /^pull\./)
+})
+
+test('命令记录只读首尾与退出码，取消绑定当前项目、任务和一次确认', async () => {
+  const s = configured()
+  s.list.capabilities = ['jobs']
+  const { task } = await prepared(s)
+  const job = '1700000000000-12345678-abcd-abcd-abcd-123456789abc'
+  const row = { job, started: 9000, status: 'running' }
+  s.respond = ({ op, task }) => {
+    if (op === 'jobs') return reply({ task, jobs: [row, { ...row, job: 'other', status: 'exited', exit: 9 }] })
+    return reply({ task, ...row, stdout: 'start' + 'x'.repeat(10000), stderr: '', stdoutTail: 'last error' })
+  }
+  const entries = await s.data((await s.data(task)).actions.find(a => a.id === 'jobs').open)
+  assert.match(entries.rows[0].title, /运行中.*前启动/)
+  assert.match(entries.rows[1].title, /失败.*9/)
+  const entry = entries.rows[0].actions[0].open
+  const detail = await s.data(entry)
+  assert.match(detail.body, /start.*\n.*省略.*\nlast error/)
+  const cancel = detail.actions.find(a => a.destructive)
+  assert.ok(cancel.confirm.includes(job))
+  assert.ok((await s.act({ ...entry, params: { ...entry.params, job: 'other' } }, cancel.id)).error)
+  assert.ok((await s.act(entry, cancel.id)).notice)
+  assert.ok((await s.act(entry, cancel.id)).error)
+  assert.equal(s.requests.filter(r => r.op === 'cancel').length, 1)
+})
+
+test('多台电脑保留独立筛选，在线优先且新配对解绑后不会自动恢复', async () => {
+  const s = configured()
+  s.list.projects[0].paired = true
+  await s.act(await projectEntry(s), 'isolated')
+  await s.act(hosts, 'choose', 'book')
+  await s.act(await projectEntry(s), 'unbind')
+  await s.act(hosts, 'choose', 'mini')
+  assert.equal((await s.data(await projectEntry(s))).actions.find(a => a.primary).id, 'prepare.isolated')
+  s.hosts[0].online = false
+  assert.equal((await s.data(hosts)).rows[0].id, 'book')
+  await s.act(hosts, 'choose', 'book')
+  assert.equal((await s.data(await projectEntry(s))).actions.find(a => a.primary).id, 'persistent')
 })

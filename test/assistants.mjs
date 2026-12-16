@@ -1,3 +1,5 @@
+import http from 'node:http'
+import { setTimeout as delay } from 'node:timers/promises'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -88,3 +90,72 @@ async function fixture(t, names, entry = cli) {
 }
 
 export { root, cli, env, git, port, processAt, fixture }
+
+export async function pair(t) {
+  const tmp = fs.realpathSync(fs.mkdtempSync('/tmp/krhp-'))
+  const read = name => fs.readFileSync(name, 'utf8')
+  const packets = []
+  const h = await port(), b = await port()
+  const bridge = async target => {
+    const proxy = http.createServer(async (req, res) => {
+      const drop = proxy.drop
+      proxy.drop = false
+      const data = []
+      for await (const part of req) data.push(part)
+      packets.push(Buffer.concat(data))
+      try {
+        const reply = await fetch('http://127.0.0.1:' + target, { method: 'POST', headers: { Connection: 'close' }, body: packets.at(-1) })
+        const bytes = Buffer.from(await reply.arrayBuffer())
+        packets.push(bytes)
+        if (drop) res.destroy()
+        else res.writeHead(reply.status).end(bytes)
+      } catch { res.destroy() }
+    }).listen(0, '127.0.0.1')
+    await once(proxy, 'listening')
+    t.after(() => proxy.close())
+    return proxy
+  }
+  const forward = await bridge(h), reverse = await bridge(b)
+  const side = async (role, listen, proxy) => {
+    const home = path.join(tmp, role), api = await port()
+    const lock = path.join(home, 'serving')
+    const run = (...args) => execFileSync(process.execPath, [cli, ...args], {
+      cwd: tmp, env: { ...env(home), HOME: tmp }, encoding: 'utf8', stdio: 'pipe'
+    })
+    const setup = (...args) => run('setup', role, ...args)
+    const stop = async () => {
+      if (!fs.existsSync(lock)) return
+      process.kill(Number(read(lock)), 'SIGTERM')
+      for (let i = 0; i < 200 && fs.existsSync(lock); i++) await delay(20)
+      assert.ok(!fs.existsSync(lock))
+    }
+    const start = () => setup('--ports', String(listen), String(proxy.address().port), String(api))
+    const post = async (op, args = {}) => {
+      const token = read(home + '/api.token')
+      const response = await fetch('http://127.0.0.1:' + api + '/v1', { method: 'POST',
+        headers: { Connection: 'close', Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ op, ...args }) })
+      const output = await response.text()
+      assert.ok(!output.includes(token))
+      const { value, error } = JSON.parse(output)
+      if (error) throw Error(error)
+      return value
+    }
+    return { home, api, run, setup, start, stop, post, pid: () => read(lock), token: () => read(home + '/api.token') }
+  }
+  const hand = await side('hand', h, reverse), brain = await side('brain', b, forward)
+  t.after(async () => {
+    await Promise.all([hand.stop(), brain.stop()])
+    fs.rmSync(tmp, { recursive: true })
+  })
+  function repo(name) {
+    const root = path.join(tmp, name)
+    fs.mkdirSync(root)
+    git(root, 'init', '-b', 'main')
+    fs.writeFileSync(root + '/a', name)
+    git(root, 'add', 'a')
+    git(root, 'commit', '-m', 'init')
+    return root
+  }
+  return { hand, brain, tmp, forward, reverse, packets, repo }
+}
