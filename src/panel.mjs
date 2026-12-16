@@ -6,16 +6,17 @@ import { dispatch, fields } from './project.mjs'
 
 export const version = '0.4.0'
 
-export function panel(config, peer, body, answer) {
+export function panel(config, peer, body, answer, pairing) {
   const reviews = new Map()
   const auth = Buffer.from('Bearer ' + config.token)
   async function call(message) {
     const { op, project, ...args } = message
     if (op === 'list') {
       check(Object.keys(message).length === 1)
-      return { role: config.role, version, projects: config.projects.map(c =>
-        ({ project: c.project, root: c.root, tasks: tasks(c) })) }
+      return { role: config.role, version, ...pairing.summary(), projects: config.projects.map(c =>
+        ({ project: c.project, root: c.root, trustedExec: c.trustedExec, tasks: tasks(c) })) }
     }
+    if (['invite', 'join', 'probe', 'cancelInvite', 'recover'].includes(op)) return pairing.call(message)
     const c = config.projects.find(c => c.project === project)
     check(c && ['prepare', 'status', 'diff', 'refresh', 'apply'].includes(op), 'project or operation denied')
     const keys = fields[op]

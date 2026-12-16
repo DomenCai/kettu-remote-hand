@@ -1,3 +1,4 @@
+import { setup } from './setup.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import { check } from './files.mjs'
@@ -19,10 +20,11 @@ function serve() {
 
 const [op, ...args] = process.argv.slice(2)
 try {
-  if (['init', 'bind', 'allow', 'trust', 'auto', 'panel'].includes(op)) console.log(JSON.stringify(configure(op, args)))
+  if (op === 'setup' || (!op && process.stdin.isTTY)) await setup(args)
+  else if (['init', 'bind', 'allow', 'trust', 'auto', 'panel'].includes(op)) console.log(JSON.stringify(configure(op, args)))
   else if (op === 'serve' && !args.length) serve()
   else {
-    check(args.length <= 1 && Object.hasOwn(fields, op), 'usage: init|bind|allow|trust|auto|panel|serve|prepare|refresh|status|diff|apply|run|exec|wait|cancel|jobs')
+    check(args.length <= 1 && Object.hasOwn(fields, op), 'usage: setup|init|bind|allow|trust|auto|panel|serve|prepare|refresh|status|diff|apply|run|exec|wait|cancel|jobs')
     console.log(JSON.stringify(await invoke(op, JSON.parse(args[0] ?? '{}')), null, 2))
   }
 } catch (e) {

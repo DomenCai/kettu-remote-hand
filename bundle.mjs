@@ -7,6 +7,7 @@ const dist = path.join(root, 'dist')
 const output = path.join(dist, 'remote-hand')
 const entries = [
   'plugin.json', 'mcp.json', 'sh.kettu/main.js', 'skills/remote-hand/SKILL.md',
+  'RemoteHand.command', 'src/setup.mjs', 'src/pairing.mjs',
   'src/brain.mjs', 'src/config.mjs', 'src/hand.mjs', 'src/jobs.mjs', 'src/panel.mjs', 'src/state.mjs',
   'src/cli.mjs', 'src/mcp.mjs', 'src/project.mjs', 'src/files.mjs', 'src/wire.mjs', 'README.md'
 ]

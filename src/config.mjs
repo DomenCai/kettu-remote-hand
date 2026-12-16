@@ -7,13 +7,13 @@ import { saveJSON } from './state.mjs'
 
 export const home = process.env.REMOTE_HAND_HOME || path.join(os.homedir(), '.kettu-remote-hand')
 export const socketPath = path.join(home, 'control.sock')
-const file = path.join(home, 'config.json')
-const tokenFile = path.join(home, 'api.token')
+export const file = path.join(home, 'config.json')
+export const tokenFile = path.join(home, 'api.token')
 const id = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value)
 const validPort = n => Number.isInteger(n) && n > 0 && n <= 65535
 const inside = (a, b) => a === b || b.startsWith(a + '/')
 
-function privateHome(create = false) {
+export function privateHome(create = false) {
   check(path.isAbsolute(home) && Buffer.byteLength(socketPath) < 104, 'use a short absolute state path')
   if (create) fs.mkdirSync(home, { mode: 0o700, recursive: true })
   const st = fs.lstatSync(home)
@@ -25,24 +25,24 @@ function privateHome(create = false) {
   return real
 }
 
-function secret(name) {
+export function secret(name) {
   const st = fs.lstatSync(name)
   check(st.isFile() && st.nlink === 1 && st.uid === process.getuid() && !(st.mode & 0o077), 'use a private 0600 key')
   return fs.readFileSync(name)
 }
 
-function readConfig() {
+export function readConfig() {
   privateHome()
   check(fs.lstatSync(file).isFile(), 'invalid config')
   const data = JSON.parse(fs.readFileSync(file, 'utf8'))
   if (!data.projects) {
-    const { role, port, peerPort, project, root, controller, commands } = data
-    return { role, port, peerPort, projects: [{ project, root, controller, commands, legacy: true }] }
+    const { project, root, controller, commands, ...settings } = data
+    return { ...settings, projects: [{ project, root, controller, commands, legacy: true }] }
   }
   return data
 }
 
-function validate(raw, creating = false) {
+export function validate(raw, creating = false) {
   const { role, port, peerPort, projects, apiPort, autoStart } = raw
   check(['brain', 'hand'].includes(role) && [port, peerPort].every(validPort) && port !== peerPort &&
     (apiPort === undefined || (validPort(apiPort) && ![port, peerPort].includes(apiPort))) &&
@@ -94,9 +94,7 @@ function validate(raw, creating = false) {
 }
 
 export function config() {
-  const value = validate(readConfig())
-  check(value.projects.length, 'bind a project first')
-  return value
+  return validate(readConfig())
 }
 
 export function configure(op, args) {
@@ -138,8 +136,11 @@ export function configure(op, args) {
     p.commands = { ...p.commands, [value]: rest }
   } else if (op === 'panel') {
     check(args.length <= 1, 'panel [port|off]')
-    if (project === 'off') delete data.apiPort
-    else {
+    if (project === 'off') {
+      delete data.apiPort
+      data.panelDisabled = true
+    } else {
+      delete data.panelDisabled
       data.apiPort = Number(project ?? 43803)
       validate(data, true)
       if (!fs.existsSync(tokenFile)) fs.writeFileSync(tokenFile, randomBytes(32).toString('hex'), { flag: 'wx', mode: 0o600 })
@@ -152,4 +153,25 @@ export function configure(op, args) {
   validate(data)
   saveJSON(file, data)
   return result
+}
+
+export function authorize(c, { trust, approve, trustedExec }) {
+  check(c.role === 'hand', '仅 Hand 本机可以授权')
+  const data = readConfig()
+  check(validate(data).fingerprint === c.fingerprint, '配置已改变，请先重启助手')
+  if (trust) {
+    const entry = data.projects.find(p => p.project === trust)
+    check(entry, '未找到已绑定项目，请检查项目名')
+    entry.trustedExec = true
+    const next = validate(data)
+    saveJSON(file, data)
+    c.projects.find(p => p.project === trust).trustedExec = true
+    c.fingerprint = next.fingerprint
+  } else {
+    check(typeof approve === 'string' && path.isAbsolute(approve) && fs.realpathSync(approve) === approve, 'use an absolute Git root')
+    validate({ ...data, projects: [...data.projects, { project: randomBytes(16).toString('hex'), root: approve }] }, true)
+    revision(approve)
+    c.approval = { root: approve, trustedExec, until: Date.now() + 600000 }
+  }
+  return true
 }
