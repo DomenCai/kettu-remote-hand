@@ -3,6 +3,7 @@ import path from 'node:path'
 import os from 'node:os'
 import { randomBytes } from 'node:crypto'
 import { check, hash, revision } from './files.mjs'
+import { busy } from './jobs.mjs'
 import { saveJSON } from './state.mjs'
 
 export const home = process.env.REMOTE_HAND_HOME || path.join(os.homedir(), '.kettu-remote-hand')
@@ -110,7 +111,9 @@ export function configure(op, args) {
   }
   const data = readConfig()
   check(!fs.lstatSync(socketPath, { throwIfNoEntry: false }) && !fs.existsSync(path.join(home, 'serving')) &&
-    !fs.existsSync(path.join(home, 'starting')), 'stop local assistant before configuring')
+    !fs.existsSync(path.join(home, 'starting')), op === 'trust'
+      ? '助手运行中，请在源电脑使用 setup hand --trust <project> 或 setup hand --untrust <project>'
+      : 'stop local assistant before configuring')
   let result = {}
   const [project, value, ...rest] = args
   if (op === 'bind') {
@@ -124,7 +127,7 @@ export function configure(op, args) {
     result = { project, keyFile }
   } else if (op === 'trust') {
     const p = data.projects.find(p => p.project === project)
-    check(data.role === 'hand' && p && args.length === 2 && ['on', 'off'].includes(value), 'trust project on|off (Hand only)')
+    check(data.role === 'hand' && p && args.length === 2 && ['on', 'off'].includes(value), '离线用法 trust <project> on|off（仅源电脑），在线请用 setup hand --trust <project> 或 --untrust <project>')
     p.trustedExec = value === 'on'
     result = { project, trustedExec: p.trustedExec }
   } else if (op === 'allow') {
@@ -155,17 +158,20 @@ export function configure(op, args) {
   return result
 }
 
-export function authorize(c, { trust, approve, trustedExec }) {
+export function authorize(c, { trust, untrust, approve, trustedExec }) {
   check(c.role === 'hand', '仅 Hand 本机可以授权')
   const data = readConfig()
   check(validate(data).fingerprint === c.fingerprint, '配置已改变，请先重启助手')
-  if (trust) {
-    const entry = data.projects.find(p => p.project === trust)
+  check([trust, untrust, approve].filter(Boolean).length === 1, '一次只能更改一项授权')
+  if (trust || untrust) {
+    const project = trust || untrust
+    const entry = data.projects.find(p => p.project === project)
     check(entry, '未找到已绑定项目，请检查项目名')
-    entry.trustedExec = true
+    check(!untrust || !busy(entry), '该项目仍在执行命令，权限未变。请等待完成，或在任务的命令记录中取消后再关闭可信执行')
+    entry.trustedExec = !!trust
     const next = validate(data)
     saveJSON(file, data)
-    c.projects.find(p => p.project === trust).trustedExec = true
+    c.projects.find(p => p.project === project).trustedExec = entry.trustedExec
     c.fingerprint = next.fingerprint
   } else {
     check(typeof approve === 'string' && path.isAbsolute(approve) && fs.realpathSync(approve) === approve, 'use an absolute Git root')

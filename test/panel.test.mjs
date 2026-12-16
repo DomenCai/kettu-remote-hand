@@ -663,7 +663,7 @@ test('新装默认地址、旧助手、显式空地址、错误端口和认证�
   assert.match((await s.panel()).text, /拒绝认证/)
   const old = configured()
   const dashboard = await old.panel()
-  assert.match(dashboard.text, /旧助手.*重载/)
+  assert.match(dashboard.text, /旧助手.*重新载入/)
   assert.ok(!dashboard.actions.some(a => a.id === 'pair'))
   assert.equal(s.opens().length, 0)
   const before = s.calls.length
@@ -701,7 +701,10 @@ test('真实面板双机新装、本机邀请、提交中断恢复、认证和�
     assert.equal(values.access, 'exec')
     const result = await h.act({ ...entry, values }, 'invite')
     assert.ok(result.open, result.error)
-    const invite = (await h.data(result.open)).body.split('\n')[1]
+    const detail = await h.data(result.open)
+    assert.match(detail.fields[0].value, /允许任意命令/)
+    assert.match(form.submit.confirm, /明文显示/)
+    const invite = detail.body.split('\n')[1]
     assert.ok(invite.startsWith('RH1.'))
     assert.ok(!JSON.stringify([result, h.calls, h.storage]).includes(invite))
     return invite
@@ -745,7 +748,11 @@ test('真实面板双机新装、本机邀请、提交中断恢复、认证和�
   assert.equal(primary(broken), 'refresh')
   await b.action('refresh')
   assert.match((await b.panel()).text, /双向认证成功/)
-  assert.match((await h.panel()).text, /双向认证成功/)
+  assert.match((await h.panel()).text, /双向认证成功.*已信任命令/)
+  hand.setup('--untrust', 'demo')
+  assert.match((await h.panel()).text, /双向认证成功.*未开启可信命令/)
+  await b.action('refresh')
+  assert.match((await b.panel()).text, /未开启可信命令/)
   await b.action('close')
   b.activate()
   assert.equal(primary(await b.panel()), 'connect')
@@ -789,4 +796,19 @@ test('多台电脑保留独立筛选，在线优先且新配对解绑后不会�
   assert.equal((await s.data(hosts)).rows[0].id, 'book')
   await s.act(hosts, 'choose', 'book')
   assert.equal((await s.data(await projectEntry(s))).actions.find(a => a.primary).id, 'persistent')
+})
+
+test('选端失败给出下一步，暂停明确保留对端权限', async () => {
+  const s = configured()
+  await s.ensure()
+  s.storageFailure = true
+  assert.match((await s.act(hosts, 'choose', 'book')).error, /未能保存电脑选择/)
+  s.storageFailure = false
+  s.failure = true
+  assert.match((await s.act(hosts, 'choose', 'book')).error, /切换映射失败.*端口/)
+  s.failure = false
+  await s.tick(2000)
+  assert.equal((await s.ensure()).mapping.hostId, 'book')
+  await s.action('close')
+  assert.match((await s.panel()).text, /仅暂停本机映射.*项目权限.*不变/)
 })

@@ -6,14 +6,15 @@ import { spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { createInterface } from 'node:readline/promises'
 import { setTimeout as delay } from 'node:timers/promises'
-import { config, file, home, privateHome, readConfig, secret, socketPath, tokenFile, validate } from './config.mjs'
+import { config, configure, file, home, privateHome, readConfig, secret, socketPath, tokenFile, validate } from './config.mjs'
 import { check } from './files.mjs'
 import { saveJSON } from './state.mjs'
 import { control, wake } from './wire.mjs'
 
 const exists = name => fs.lstatSync(name, { throwIfNoEntry: false })
 const lock = path.join(home, 'serving')
-const usage = 'setup hand|brain [--restart] [--copy] [--trust project | --approve-root /path]'
+export const usage = 'setup hand|brain [--restart] [--copy] [--ports port peerPort apiPort]\n仅源电脑可追加 --trust <project>、--untrust <project> 或 --approve-root <Git根目录>，三选一'
+const revoked = project => '已关闭 ' + project + ' 的可信执行。预设命令、文件同步和项目绑定仍保留。'
 const absolute = input => {
   const value = input.trim().replace(/^(['"])(.*)\1$/, '$2')
   check(path.isAbsolute(value) || value.startsWith('~/'), '请输入绝对路径或 ~/ 路径')
@@ -50,22 +51,25 @@ function verifyLegacy(pid) {
 async function choose(c, options) {
   const rl = createInterface({ input: process.stdin, output: process.stderr })
   try {
-    if (c.role === 'hand' && !options.trust && !options.approve) {
-      for (const [i, p] of c.projects.entries()) console.error(i + 1, p.project, p.root, p.trustedExec ? '已授权' : '')
+    if (c.role === 'hand' && !options.trust && !options.untrust && !options.approve) {
+      for (const [i, p] of c.projects.entries()) console.error(i + 1, p.project, p.root, p.trustedExec ? '可信执行已开启（选编号可关闭）' : '可信执行未开启')
       const input = (await rl.question('已有项目输入编号，新项目粘贴 Git 根目录（支持 ~/，回车跳过）> ')).trim()
       if (input) {
         const root = /^\d+$/.test(input) ? c.projects[Number(input) - 1]?.root : absolute(input)
         check(root, '项目编号不存在，请重新 setup')
         const p = c.projects.find(item => item.root === root)
         if (!p) options.approve = root
-        if (!p?.trustedExec) {
-          const yes = await rl.question('允许配对电脑在 ' + (p?.root ?? options.approve) + ' 以本机用户身份执行任意命令？[y/N] ')
+        if (p?.trustedExec) {
+          const yes = await rl.question('关闭 ' + p.project + ' 的可信执行？保留预设命令和文件同步。回车保持不变 [y/N] ')
+          if (yes === 'y') options.untrust = p.project
+        } else {
+          const yes = await rl.question('允许配对电脑在 ' + (p?.root ?? options.approve) + ' 以本机用户身份执行任意命令（权限不限于项目目录，无需逐条确认）？[y/N] ')
           options.trustedExec = yes === 'y'
           if (p && options.trustedExec) options.trust = p.project
         }
       }
     }
-    if (!options.copy && process.platform === 'darwin') options.copy = await rl.question('复制面板密钥到剪贴板？[y/N] ') === 'y'
+    if (!options.untrust && !options.copy && process.platform === 'darwin') options.copy = await rl.question('复制本机面板密钥到剪贴板？仅粘贴到本机 apiToken，用后清空。[y/N] ') === 'y'
   } finally { rl.close() }
 }
 
@@ -97,14 +101,17 @@ export async function setup(args) {
       options.ports = { port, peerPort, apiPort }
     } else if (arg === '--restart') options.restart = true
     else {
-      check(role === 'hand' && !options.trust && !options.approve && ['--trust', '--approve-root'].includes(arg) && args[0], usage)
-      options[arg === '--trust' ? 'trust' : 'approve'] = args.shift()
+      check(role === 'hand' && !options.trust && !options.untrust && !options.approve &&
+        ['--trust', '--untrust', '--approve-root'].includes(arg) && args[0] && !args[0].startsWith('--'), usage)
+      options[arg === '--approve-root' ? 'approve' : arg.slice(2)] = args.shift()
     }
   }
   if (options.approve) {
     options.approve = absolute(options.approve)
     options.trustedExec = true
   }
+  const target = options.trust || options.untrust
+  if (target) check(exists(file), '未找到已绑定项目，请先在源电脑配对')
   privateHome(true)
   const starting = path.join(home, 'starting')
   check(!exists(starting), '已有启动锁，请等待启动完成或核实残留锁')
@@ -117,13 +124,28 @@ export async function setup(args) {
   }
   if (installed) validate(data)
   check(data.role === role, '角色冲突，原配置已保留。请运行 node src/cli.mjs setup ' + data.role)
-  check(!data.panelDisabled, '面板已停用。确认恢复后运行 node src/cli.mjs panel，再重新 setup')
-  const hint = '请确认没有运行中的任务，再执行 node src/cli.mjs setup ' + role + ' --restart'
+  if (target) check(data.projects.some(p => p.project === target), '未找到已绑定项目，请检查项目名')
   const running = exists(socketPath)
+  // 撤权无需启用面板，也不应先唤醒仍持有授权的旧进程。
+  if (options.untrust && !running && !options.restart && !options.copy) {
+    configure('trust', [options.untrust, 'off'])
+    console.log(revoked(options.untrust))
+    return
+  }
+  const controlOnly = target && running && !options.restart && !options.copy
+  check(controlOnly || !data.panelDisabled, '面板已停用。确认恢复后运行 node src/cli.mjs panel，再重新 setup')
+  const hint = '当前助手缺少所需能力。请确认没有运行中的命令，执行 node src/cli.mjs setup ' + role + ' --restart 后重新设置'
   if (running) {
     check(installed && running.isSocket() && exists(lock), '无法核实已有助手，请检查控制套接字和锁')
-    const info = await control(config(), 'setupInfo').catch(() => null)
-    if (!options.restart && (!info?.pairing || !data.apiPort)) {
+    const current = config()
+    const info = await control(current, 'setupInfo').catch(() => null)
+    if (controlOnly && (options.trust ? info?.pairing : info?.untrust)) {
+      await control(current, 'authorize', { trust: options.trust, untrust: options.untrust })
+      console.log(options.untrust ? revoked(target) : '已开启 ' + target + ' 的可信执行')
+      return
+    }
+    if (!options.restart && (!info?.pairing || (role === 'hand' && !info.untrust) || !data.apiPort)) {
+      check(!data.panelDisabled, '旧助手不支持在线撤权。请等待命令结束后停止助手，用 trust <project> off 关闭可信执行')
       check(process.stdin.isTTY && await ask('需要升级助手。确认没有运行中的任务并立即重启？[y/N] ') === 'y', hint)
       options.restart = true
     }
@@ -160,10 +182,14 @@ export async function setup(args) {
   }
   const c = config()
   const info = await control(c, 'setupInfo')
-  check(info?.pairing, hint)
+  check(info?.pairing && (role !== 'hand' || info.untrust), hint)
   if (process.stdin.isTTY && (!continuing || !installed || !hadPanel)) await choose(c, options)
-  const { trust, approve, trustedExec } = options
-  if (trust || approve) await control(c, 'authorize', { trust, approve, trustedExec })
+  const { trust, untrust, approve, trustedExec } = options
+  if (trust || untrust || approve) await control(c, 'authorize', { trust, untrust, approve, trustedExec })
+  if (untrust) {
+    console.log(revoked(untrust))
+    if (!options.copy) return
+  }
   if (options.copy) {
     check(process.platform === 'darwin' && spawnSync('/usr/bin/pbcopy', [], { input: c.token }).status === 0,
       '复制失败，请在本机打开 ' + tokenFile)
@@ -174,5 +200,5 @@ export async function setup(args) {
   if (!continuing || !hadPanel) console.log(options.copy ? '已复制，请粘贴后清空剪贴板' : '本机密钥文件 ' + tokenFile + '，Mac 复制请追加 --copy')
   if (trust) console.log('已允许 ' + trust + ' 的配对电脑在本机执行命令')
   if (approve) console.log('10 分钟内在本机面板确认目录并生成邀请。' + (trustedExec ? '允许授权配对电脑执行命令。' : '未授权执行命令。'))
-  console.log('在两端面板选择对方电脑并连接。重连可再次运行 node src/cli.mjs setup ' + role)
+  console.log('首次在两端「远程助手」互选电脑。断线时检查对端在线状态和转发端口，手动暂停须在本机面板恢复。')
 }

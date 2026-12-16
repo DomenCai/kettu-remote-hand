@@ -7,7 +7,7 @@ let preference = Promise.resolve()
 let preferenceError = ''
 let catalog, report, preview, busy
 let ticket, probe, checking
-const upgrade = '旧助手缺少配对能力。请两端先从原来源更新并重载插件，再双击新版 RemoteHand.command 升级助手。'
+const upgrade = '旧助手缺少配对能力。请两端先从原来源更新并重新载入插件，再双击新版 RemoteHand.command 升级助手。'
 const launch = '双击包顶层 RemoteHand.command 启动本机助手，核对其输出的面板端口。'
 let warning = ''
 
@@ -58,7 +58,7 @@ async function reconcile(version, status) {
     }
   }
   if (preferenceError) throw Error(preferenceError)
-  if (status.paused) return ['paused', '已手动暂停，仅面板「连接并恢复自动」可恢复']
+  if (status.paused) return ['paused', '已手动暂停本机映射，项目权限不变。点「连接并恢复自动」恢复']
 
   const problem = invalid(m)
   if (problem) return ['invalid', problem]
@@ -72,13 +72,13 @@ async function reconcile(version, status) {
   status.computer = host?.name?.slice(0, 64)
   if (!host || !host.online) {
     if (active) await kettu.call('remote.forward.close', active.id)
-    return ['retry', host ? '对端离线' : '未找到已配对的对端']
+    return ['retry', host ? '对端离线，请唤醒对方电脑并打开 Kettu' : '未找到对端，请重新选择已配对电脑']
   }
 
   if (tunnels.some(t => t.localPort === m.localPort && !matches(t, m) && !matches(t, previous)))
     return ['retry', '本地端口已有其他映射，未操作该隧道']
 
-  // 打开前记住目标。即使重载时设置已变，也能回收上一条映射。
+  // 打开前记住目标。即使重新载入时设置已变，也能回收上一条映射。
   if (!same(previous, m)) await kettu.call('storage.set', 'managed', m)
   if (version !== generation) return
   if (active) return ['mapped', '已复用回环映射']
@@ -147,7 +147,7 @@ function manual(paused) {
       await kettu.call('storage.set', 'paused', paused)
       preferenceError = ''
     } catch (error) {
-      preferenceError = '无法保存开关，本次已暂停，重载前请重试。' + String(error)
+      preferenceError = '无法保存开关，本次已暂停，重新载入前请重试。' + String(error)
     }
   })
   return changed()
@@ -376,14 +376,14 @@ async function dashboard(version) {
   let repair = false
   const peer = '对端  ' + (name || m?.hostId?.slice(0, 8) || '未选择')
   let connection = peer + ' · ' +
-    (paused ? '自动连接已暂停' : state === 'mapped' ? '仅已映射 · ' + reason :
+    (paused ? (failed ? '自动连接已暂停，关闭映射失败，请检查转发权限和现有隧道' : '自动连接已暂停') : state === 'mapped' ? '仅已映射 · ' + reason :
       (failed ? '检查转发权限和端口占用' : reason) + wait)
   const rows = [warning]
   const actions = []
   if (preferenceError) {
     actions.push(button('close', '重新保存暂停状态', { primary: true }))
   } else if (paused) {
-    rows.push('恢复前不会自动连接或访问助手。')
+    rows.push('仅暂停本机映射，面板不再访问助手。对端仍可连接，项目权限和运行中的命令不变。需关闭可信执行请在源电脑双击 RemoteHand.command，选 s 和项目编号。')
     actions.push(button('connect', '连接并恢复自动', { primary: true, icon: 'play' }))
   } else if (!busy) {
     let ready = false
@@ -404,7 +404,7 @@ async function dashboard(version) {
       const stable = p && p.mode === 'persistent' && p.tasks.find(t => t.mode === 'persistent')
       rows.unshift('本机 · ' + roles[catalog.role] + ' · 助手可用 ' + clock(Date.now()))
       if (!usable) rows.push(upgrade)
-      else if (!supported('jobs')) rows.push('旧助手不支持命令记录。请从原来源重载后重启新版助手。')
+      else if (!supported('jobs')) rows.push('旧助手不支持命令记录。请从原来源重新载入后重启新版助手。')
       if (!hosts.some(h => !h.isSelf)) rows.push('请先在 Kettu 配对另一台电脑，再选择对端。')
       else if (state !== 'mapped') rows.push('请两端互选在线电脑，检查转发权限及端口。')
       const mapped = state === 'mapped'
@@ -440,7 +440,7 @@ async function dashboard(version) {
   if (repair || (actions[0].id === 'hosts' && (name || !catalog))) actions.unshift(refresh)
   else actions.push(refresh)
   actions[0].primary = true
-  if (!paused && !preferenceError) actions.push(button('close', '关闭并暂停自动连接', { destructive: true, icon: 'lock' }))
+  if (!paused && !preferenceError) actions.push(button('close', '手动暂停本机映射', { destructive: true, icon: 'lock', description: '仅暂停本机映射，不撤销对端权限或停止命令。' }))
   rows.splice(1, 0, connection)
   return { text: rows.filter(Boolean).join('\n'), actions }
 }
@@ -490,7 +490,7 @@ function pairForm(params) {
   ]
   return { scope: [roles[catalog.role], catalog.computer], fields,
     submit: button(hand ? 'invite' : 'join', pairLabel(), { confirm: hand ?
-      '确认所选目录和权限？持码方可在五分钟内配对一次，配对授权长期有效。' : '确认与所选源电脑建立长期项目绑定？' }) }
+      '确认所选目录和权限？下一页会明文显示邀请码。仅交给可信接收者，五分钟内限用一次，配对授权长期有效。' : '确认与所选源电脑建立长期项目绑定？请核对电脑身份，接入后清空剪贴板。' }) }
 }
 
 function waiting(params) {
@@ -513,7 +513,7 @@ async function pairAction({ view, action, row, params, values }, send, version) 
   let result
   if (view === 'pair') {
     const root = values.root.trim()
-    requirePanel(!root.includes('RH1.'), '请核对目录')
+    requirePanel(!root.includes('RH1.') && (!root || root.startsWith('/') || root.startsWith('~/')), '请填写绝对路径或 ~/ 路径，勿在目录中填写凭证')
     if (hand) {
       requirePanel(action === 'invite' && root && /^[\w-]{0,64}$/.test(values.project), '请核对目录及英文项目名')
       const trustedExec = values.access === 'exec'
@@ -522,7 +522,7 @@ async function pairAction({ view, action, row, params, values }, send, version) 
       const value = await send({ op: action, project: values.project, root, trustedExec })
       const match = codePattern.exec(value.invite)
       requirePanel(match && match[1] === value.project && Number(match[2]) === value.expiresAt)
-      ticket = value
+      ticket = { ...value, trustedExec }
       return { open: { view: 'ticket', params: { list: catalog.id } } }
     }
     const invite = values.invite.trim()
@@ -657,7 +657,8 @@ function projectView(p, params) {
     subtitle: '常驻镜像复用固定目录，适合日常接续。独立任务每次从源项目新建，适合委派。两种模式可同时使用。',
     fields: [field('本机 · ' + roles[catalog.role], p.root), field('对端电脑', catalog.computer),
       field('项目认证', supported('probe') ? lastProbe(p) : upgrade),
-      ...(catalog.role === 'hand' ? [field('命令权限', p.trustedExec ? '已允许在本机执行任意命令' : '未开启 · 双击 RemoteHand.command 选 s 和项目编号授权')] : [])],
+      ...(catalog.role === 'hand' ? [field('命令权限', (p.trustedExec ? '已允许任意命令' : '可信执行未开启') +
+        ' · 双击源电脑 RemoteHand.command，选 s 和项目编号' + (p.trustedExec ? '关闭' : '开启'))] : [])],
     actions
   }
 }
@@ -807,7 +808,7 @@ kettu.on('view.data', async ({ view, params = {} }) => {
     if (view === 'ticket') {
       requirePanel(catalog && params.list === catalog.id && ticket && Date.now() < ticket.expiresAt)
       return { title: ticket.project, subtitle: '仅向可信镜像电脑安全传递。五分钟内限用一次，勿发聊天，使用后清空剪贴板。',
-        body: plain(ticket.invite), fields: [field('到期', clock(ticket.expiresAt))],
+        body: plain(ticket.invite), fields: [field('权限', ticket.trustedExec ? '文件同步和可信执行（允许任意命令）' : '文件同步'), field('到期', clock(ticket.expiresAt))],
         actions: [link('tunnels', '返回首页核对配对或取消邀请')] }
     }
     if (view === 'projects') return projects(params)
@@ -841,6 +842,8 @@ async function readProjects(send, version) {
   }
   const id = await nonce()
   requirePanel(version === generation)
+  if (data.role === 'hand' && probe && data.projects.find(p => p.project === probe.project)?.trustedExec !==
+    catalog?.projects.find(p => p.project === probe.project)?.trustedExec) probe = null
   if (ticket && !data.pendingInvites?.some(i => i.project === ticket.project && i.expiresAt === ticket.expiresAt)) ticket = null
   catalog = { ...data, id, scope }
   report = preview = null
@@ -875,12 +878,17 @@ async function operate(input) {
     return { notice: '已清除提示' }
   }
   if (view === 'hosts' && action === 'choose') {
-    const hosts = await kettu.call('remote.hosts.list')
+    const hosts = await kettu.call('remote.hosts.list').catch(() => {
+      throw new PanelError('无法读取已配对电脑，请核对 Kettu 的电脑访问权限')
+    })
     requirePanel(hosts.some(h => h.id === row && !h.isSelf), '请选择已配对的对端')
     const legacy = (await kettu.call('settings.get', 'host')).trim()
-    await kettu.call('storage.set', 'computer', { id: row, legacy })
+    await kettu.call('storage.set', 'computer', { id: row, legacy }).catch(() => {
+      throw new PanelError('未能保存电脑选择，请检查插件存储并重新选择')
+    })
     const result = await changed()
-    return { open: { view: 'tunnels' }, notice: result.failed ? '已保存电脑，请核对转发权限和端口' : '已选择电脑 · ' + result.reason }
+    if (result.failed) return { error: '电脑选择已保存，但切换映射失败。请检查转发权限、旧隧道和端口占用' }
+    return { open: { view: 'tunnels' }, notice: '已选择电脑 · ' + result.reason }
   }
   if (view === 'tunnels' && action === 'list') return readProjects(send, version)
   if (view === 'pair' || view === 'pending') return pairAction(input, send, version)
@@ -970,7 +978,7 @@ kettu.on('view.action', async input => {
     if (action === 'refresh') {
       probe = null
       await check()
-      return { notice: '已刷新' }
+      return {}
     }
     if (action === 'connect' || action === 'close') {
       const { state, reason } = await manual(action === 'close')

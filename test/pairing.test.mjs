@@ -126,6 +126,11 @@ test('旧安装保留端口、关闭选项、项目密钥、命令和已有锁',
   await hand.stop()
   hand.run('panel', 'off')
   assert.throws(() => hand.setup(), /停用/)
+  assert.match(hand.setup('--untrust', 'legacy'), /已关闭/)
+  assert.equal(JSON.parse(read()).projects[0].trustedExec, false)
+  assert.equal(JSON.parse(read()).panelDisabled, true)
+  assert.throws(() => hand.run('setup', 'brain', '--untrust', 'legacy'), /仅源电脑/)
+  assert.match(hand.run('setup', '--help'), /--untrust/)
   assert.ok(!fs.existsSync(hand.home + '/serving'))
 })
 

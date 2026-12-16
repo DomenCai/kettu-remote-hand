@@ -122,7 +122,7 @@ export function listen(config) {
     check(msg.version === version && msg.fingerprint === config.fingerprint, 'assistant or config changed, restart manually')
     if (msg.op === 'hello') return instance
     check(msg.instance === instance, 'assistant changed, check status')
-    if (msg.op === 'setupInfo') return { pairing: true, pid: process.pid, busy: config.projects.some(busy) }
+    if (msg.op === 'setupInfo') return { pairing: true, untrust: true, pid: process.pid, busy: config.projects.some(busy) }
     if (msg.op === 'authorize') return authorize(config, msg.args)
     return local(config, peer, msg)
   }, JSON.parse(data))))
