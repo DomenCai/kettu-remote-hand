@@ -1,153 +1,89 @@
-import path from 'node:path'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import { pair, port } from './assistants.mjs'
+import path from 'node:path'
+import { fixture, pair, read, service, temporary, until } from './assistants.mjs'
 
-test('首次设置、双向认证、热绑定、项目授权、重启与增量配对', async t => {
-  const { hand, brain, tmp, packets, repo, reverse } = await pair(t)
-  const root = repo('demo')
-  for (const side of [hand, brain]) {
-    const output = side.start()
-    const pid = side.pid()
-    assert.ok(!output.includes(side.token()))
-    assert.match(side.setup(), /已在运行/)
-    assert.equal(side.pid(), pid)
-    const info = await side.post('list')
-    assert.ok(info.capabilities.includes('probe'))
-    assert.deepEqual(info.projects, [])
+test('认领窗口、令牌重置、认证边界和状态权限', async t => {
+  const s = await service(path.join(temporary(t), 'one'))
+  t.after(() => s.stop())
+  await s.start()
+  await s.api('claim', { token: s.token }, 'forbidden')
+  assert.equal(s.setup().apiUrl, s.url)
+  const { device } = await s.claim()
+  assert.match(device.id, /^[a-f0-9]{32}$/)
+  s.setup()
+  await s.api('claim', { token: s.token }, 'forbidden')
+  assert.equal(read(s.home, 'state.json').includes(s.token), false)
+  for (const [headers, url, method] of [[{}], [{ ...s.auth, Origin: '' }], [s.auth, '/'], [s.auth, '/v1', 'GET'],
+    [{ Authorization: 'Bearer ' + '0'.repeat(64) }]]) {
+    const r = await s.request({ op: 'overview' }, headers, url, method)
+    assert.equal(r.status, 403)
+    assert.equal(await r.text(), '{"error":"denied"}')
   }
-  assert.throws(() => hand.run('setup', 'brain'), /冲突/)
-  const project = 'demo'
-  await assert.rejects(hand.post('invite', { root, trustedExec: true }), /approve-root/)
-  await assert.rejects(brain.post('invite', { root }), /Hand/)
-  await assert.rejects(hand.post('exec', { project, command: 'pwd' }), /denied/)
-  hand.setup('--approve-root', '~/demo/')
-  assert.equal((await hand.post('list')).approvedRoot, root)
-  const args = { root, project: '', trustedExec: true }
-  const first = await hand.post('invite', args)
-  const summary = await hand.post('list')
-  assert.equal(summary.pendingInvites[0].project, project)
-  assert.ok(!JSON.stringify(summary).includes(first.invite))
-  await assert.rejects(hand.post('invite', args), /pending/)
-  await hand.post('cancelInvite', { project })
-  await assert.rejects(brain.post('join', { invite: first.invite }), /rejected/)
-  const { invite, expiresAt } = await hand.post('invite', args)
-  await assert.rejects(brain.post('join', { invite: invite.replace(String(expiresAt), '1000000000000') }), /expired/)
-  await assert.rejects(brain.post('join', { invite, root }), /empty/)
-  await assert.rejects(brain.post('join', { invite, trustedExec: true }), /invalid/)
-  const main = path.join(tmp, 'Mirrors/demo/main')
-  assert.deepEqual(await brain.post('join', { invite, root: '' }), { project, root: main })
-  await assert.rejects(brain.post('join', { invite }), /duplicate/)
-  await assert.rejects(hand.post('invite', { root, project: 'other' }), /overlapping/)
-  const key = fs.readFileSync(hand.home + '/pair-demo.key')
-  assert.ok(key.equals(fs.readFileSync(brain.home + '/pair-demo.key')))
-  for (const bytes of packets) assert.ok(!bytes.includes(invite) && !bytes.includes(key) && !bytes.includes(key.toString('hex')))
-  for (const side of [hand, brain]) {
-    const probe = await side.post('probe', { project })
-    assert.ok(probe.roundTrip && probe.trustedExec && probe.peerCapabilities.includes('exec'))
-  }
-  reverse.drop = true
-  await assert.rejects(brain.post('probe', { project }), /reverse tunnel/)
-  const { task } = await brain.post('prepare', { project, mode: 'persistent' })
-  assert.equal(fs.readFileSync(main + '/a', 'utf8'), 'demo')
-  const other = await hand.post('invite', { root: repo('second') })
-  await assert.rejects(brain.post('join', { invite: other.invite, root: main + '/inside' }), /overlapping/)
-  await brain.post('join', { invite: other.invite })
-  assert.equal((await brain.post('probe', { project: 'second' })).trustedExec, false)
-  const pid = hand.pid()
-  hand.setup('--trust', 'second')
-  assert.equal(hand.pid(), pid)
-  assert.equal((await brain.post('probe', { project: 'second' })).trustedExec, true)
-  hand.setup('--restart')
-  brain.setup('--restart')
-  assert.ok(key.equals(fs.readFileSync(hand.home + '/pair-demo.key')))
-  assert.equal((await hand.post('status', { project, task })).task, task)
+  s.setup('--reset-panel')
+  assert.equal((await s.request({ op: 'overview' })).status, 403)
+  await s.api('claim', { token: 'a'.repeat(64) })
+  assert.equal(fs.statSync(s.home).mode & 0o777, 0o700)
+  for (const name of fs.readdirSync(s.home)) assert.equal(fs.statSync(path.join(s.home, name)).mode & 0o777, 0o600)
 })
 
-test('确认回包丢失可重新签发，提交回包丢失可重启恢复', async t => {
-  const { hand, brain, repo, reverse, forward } = await pair(t)
-  hand.start()
-  brain.start()
-  const root = repo('demo'), project = 'demo'
-  const first = await hand.post('invite', { root })
-  reverse.drop = true
-  await assert.rejects(brain.post('join', { invite: first.invite }))
-  assert.equal((await hand.post('list')).projects.length, 0)
-  await assert.rejects(brain.post('recover', { project }))
-  await hand.post('cancelInvite', { project })
-  const next = await hand.post('invite', { root })
-  forward.drop = true
-  await assert.rejects(brain.post('join', { invite: next.invite }))
-  assert.equal((await hand.post('list')).projects.length, 1)
-  brain.setup('--restart')
-  const info = await brain.post('list')
-  assert.equal(info.projects.length, 0)
-  assert.equal(info.pendingJoins.length, 2)
-  const { id, root: original } = info.pendingJoins[0]
-  fs.mkdirSync(original, { recursive: true })
-  fs.writeFileSync(original + '/local', 'preserve')
-  await assert.rejects(brain.post('recover', { project, id }), /empty/)
-  await brain.post('recover', { project, id, root: '~/new/demo/main' })
-  assert.equal(fs.readFileSync(original + '/local', 'utf8'), 'preserve')
-  assert.ok((await brain.post('probe', { project })).roundTrip)
+test('四步配对、防篡改、项目授权、实时改档、撤销和忘记', async t => {
+  const f = await fixture(t)
+  const { hand, brain, repo, dir } = f
+  const peer = hand.device.id
+  const access = { level: 'projects', projects: [{ root: repo, exec: false }] }
+  await hand.api('pairStart', { hostId: 'brain-host' }, 'invalid')
+  await pair(f, access, true)
+  await hand.api('pairStart', { hostId: 'brain-host', level: 'full' }, 'invalid')
+  assert.deepEqual(await brain.api('peerProjects', { peer }), access)
+  await brain.api('mirrorCreate', { peer, handRoot: dir }, 'forbidden')
+  const { mirror } = await brain.api('mirrorCreate', { peer, handRoot: repo })
+  assert.equal(mirror.state, 'creating')
+  await until(async () => (await brain.api('overview')).mirrors[0].state === 'ready')
+  const exec = cwd => brain.tool(mirror.root, 'exec', { command: 'pwd', cwd, waitMs: 5000 })
+  assert.throws(() => exec(), /forbidden/)
+  await hand.api('grant', { peer: brain.device.id, level: 'full' })
+  assert.equal((await brain.api('check', { peer })).level, 'full')
+  assert.equal(exec().stdout.trim(), repo)
+  fs.symlinkSync(dir, path.join(repo, 'outside'))
+  assert.throws(() => exec('outside'), /链接/)
+  assert.throws(() => exec('../'), /目录/)
+  await hand.api('grant', { peer: brain.device.id, ...access })
+  assert.throws(() => exec(), /forbidden/)
+  await hand.api('revoke', { peer: brain.device.id })
+  assert.throws(() => brain.tool(mirror.root, 'status'), /revoked/)
+  await brain.api('peerProjects', { peer }, 'revoked')
+  assert.equal((await brain.api('check', { peer })).ok, false)
+  await brain.api('forget', { peer })
+  assert.equal((await brain.api('overview')).mirrors[0].state, 'error')
+  assert.equal(read(mirror.root, 'a'), 'base\n')
 })
-
-test('旧安装保留端口、关闭选项、项目密钥、命令和已有锁', async t => {
-  const { hand, repo } = await pair(t)
-  const root = repo('legacy')
-  const p = await port(), remote = await port(), api = hand.api
-  hand.run('init', 'hand', String(p), String(remote))
-  hand.run('bind', 'legacy', root)
-  hand.run('allow', 'legacy', 'pwd', '/bin/pwd')
-  hand.run('panel', String(api))
-  hand.run('auto', 'off')
-  const config = hand.home + '/config.json'
-  const read = () => fs.readFileSync(config, 'utf8')
-  const before = read(), token = hand.token()
-  const key = fs.readFileSync(hand.home + '/pair-legacy.key')
-  for (const name of ['starting', 'serving', 'control.sock']) {
-    const lock = path.join(hand.home, name)
-    fs.writeFileSync(lock, 'reserved')
-    assert.throws(() => hand.setup())
-    assert.equal(fs.readFileSync(lock, 'utf8'), 'reserved')
-    assert.equal(read(), before)
-    fs.unlinkSync(lock)
-  }
-  assert.throws(() => hand.start(), /冲突/)
-  assert.match(hand.setup(), /保持关闭/)
-  assert.equal(read(), before)
-  assert.equal((await hand.post('list')).projects[0].trustedExec, undefined)
-  hand.setup('--trust', 'legacy')
-  const expected = JSON.parse(before)
-  expected.projects[0].trustedExec = true
-  assert.deepEqual(JSON.parse(read()), expected)
-  assert.ok(token === hand.token() && key.equals(fs.readFileSync(hand.home + '/pair-legacy.key')))
-  await hand.stop()
-  hand.run('panel', 'off')
-  assert.throws(() => hand.setup(), /停用/)
-  assert.match(hand.setup('--untrust', 'legacy'), /已关闭/)
-  assert.equal(JSON.parse(read()).projects[0].trustedExec, false)
-  assert.equal(JSON.parse(read()).panelDisabled, true)
-  assert.throws(() => hand.run('setup', 'brain', '--untrust', 'legacy'), /仅源电脑/)
-  assert.match(hand.run('setup', '--help'), /--untrust/)
-  assert.ok(!fs.existsSync(hand.home + '/serving'))
-})
-
-test('错误票据、单向断线与对端离线不产生配置', async t => {
-  const { hand, brain, repo, reverse } = await pair(t)
-  hand.start()
-  brain.start()
-  const root = repo('demo')
-  const { invite } = await hand.post('invite', { root })
-  const wrong = invite.slice(0, -1) + (invite.endsWith('a') ? 'b' : 'a')
-  await assert.rejects(brain.post('join', { invite: wrong }), /rejected/)
-  await assert.rejects(brain.post('join', { invite, root: brain.home + '/mirror' }), /overlapping/)
-  reverse.close()
-  await assert.rejects(brain.post('join', { invite }), /connection failed/)
-  assert.deepEqual((await hand.post('list')).projects, [])
-  assert.deepEqual((await brain.post('list')).pendingJoins, [])
-  await hand.stop()
-  await assert.rejects(brain.post('join', { invite }), /connection failed/)
-  assert.deepEqual((await brain.post('list')).projects, [])
+test('隧道拒绝重放包和跨请求复用的响应', async t => {
+  const { createServer } = await import('node:http')
+  const { once } = await import('node:events')
+  const f = await fixture(t)
+  await pair(f)
+  const { brain, hand } = f
+  const peer = hand.device.id
+  let packet, response
+  const send = body => fetch('http://127.0.0.1:' + hand.port, { method: 'POST', body })
+  const proxy = createServer(async (req, res) => {
+    const chunks = []
+    for await (const part of req) chunks.push(part)
+    if (!packet) {
+      packet = Buffer.concat(chunks)
+      response = Buffer.from(await (await send(packet)).arrayBuffer())
+    }
+    res.end(response)
+  })
+  proxy.listen(0, '127.0.0.1')
+  await once(proxy, 'listening')
+  t.after(() => proxy.close())
+  await brain.api('tunnel', { peer, localPort: proxy.address().port })
+  assert.equal((await brain.api('check', { peer })).ok, true)
+  assert.equal((await send(packet)).status, 403)
+  assert.equal((await brain.api('check', { peer })).ok, false)
+  await brain.api('tunnel', { peer, localPort: null })
+  await brain.api('peerProjects', { peer }, 'offline')
 })

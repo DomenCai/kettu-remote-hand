@@ -1,161 +1,137 @@
-import http from 'node:http'
-import { setTimeout as delay } from 'node:timers/promises'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import net from 'node:net'
 import { execFileSync, spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
-import { createInterface } from 'node:readline'
+import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 
-const root = fileURLToPath(new URL('../', import.meta.url))
-const cli = path.join(root, 'src/cli.mjs')
-const env = home => ({ ...process.env, REMOTE_HAND_HOME: home, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' })
-function git(cwd, ...args) {
-  return execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@localhost', ...args],
-    { cwd, env: env(cwd), encoding: 'utf8' }).trim()
-}
+const cli = fileURLToPath(new URL('../src/cli.mjs', import.meta.url))
+const mcp = fileURLToPath(new URL('../src/mcp.mjs', import.meta.url))
+export const write = (dir, name, content) => fs.writeFileSync(path.join(dir, name), content)
+export const read = (dir, name) => fs.readFileSync(path.join(dir, name), 'utf8')
+export const exists = (dir, name) => fs.existsSync(path.join(dir, name))
+export const git = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=test', '-c',
+  'user.email=test@localhost', ...args], { cwd, encoding: 'utf8',
+  env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } }).trim()
 
 async function port() {
-  const socket = net.createServer().listen(0, '127.0.0.1')
-  await once(socket, 'listening')
-  const n = socket.address().port
-  socket.close()
+  const s = net.createServer().listen(0, '127.0.0.1')
+  await once(s, 'listening')
+  const n = s.address().port
+  s.close()
   return n
 }
 
-function processAt(t, cwd, home, cmd, args, extra = {}) {
-  const child = spawn(cmd, args, { cwd, env: { ...env(home), ...extra }, stdio: ['pipe', 'pipe', 'inherit'] })
-  t.after(async () => {
-    if (child.exitCode === null && !child.signalCode) {
-      const exit = once(child, 'exit')
-      child.kill()
-      await exit
-    }
-  })
-  return { child, lines: createInterface({ input: child.stdout })[Symbol.asyncIterator]() }
-}
-
-function cliAt(entry, home, cwd, ...args) {
-  return JSON.parse(execFileSync(process.execPath, [entry, ...args], { cwd, env: env(home), encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'] }))
-}
-
-async function fixture(t, names, entry = cli) {
-  const tmp = fs.realpathSync(fs.mkdtempSync('/tmp/krh-'))
-  const hand = path.join(tmp, 'hand'), brain = path.join(tmp, 'brain')
-  const h = await port(), b = await port(), api = await port()
-  const repo = name => path.join(tmp, name)
-  const main = name => path.join(tmp, 'mirrors', name, 'main')
-  const setup = (home, ...args) => cliAt(entry, home, tmp, ...args)
-  setup(hand, 'init', 'hand', h, b)
-  setup(brain, 'init', 'brain', b, h)
-  for (const name of names) {
-    fs.mkdirSync(repo(name))
-    git(repo(name), 'init', '-b', 'main')
-    fs.writeFileSync(path.join(repo(name), 'a'), name)
-    git(repo(name), 'add', 'a')
-    git(repo(name), 'commit', '-m', 'initial')
-    const { keyFile } = setup(hand, 'bind', name, repo(name))
-    fs.copyFileSync(keyFile, path.join(brain, path.basename(keyFile)))
-    setup(brain, 'bind', name, main(name))
+export async function until(fn) {
+  for (let i = 0; i < 200; i++) {
+    const result = await fn()
+    if (result) return result
+    await delay(50)
   }
-  setup(hand, 'allow', names[0], 'pwd', '/bin/pwd')
-  const { apiUrl, tokenFile } = setup(hand, 'panel', api)
-  const token = fs.readFileSync(tokenFile, 'utf8')
-  async function http(data, auth = token) {
-    const res = await fetch(apiUrl + '/v1', { method: 'POST', headers: {
-      'Content-Type': 'application/json', Authorization: 'Bearer ' + auth }, body: JSON.stringify(data) })
-    const output = await res.text()
-    assert.ok(!output.includes(token))
-    const result = JSON.parse(output)
-    if (result.error) throw Error(result.error)
+  assert.fail('等待助手超时')
+}
+
+export function temporary(t) {
+  const tmp = fs.realpathSync(fs.mkdtempSync('/tmp/rh-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  return tmp
+}
+
+export async function service(dir) {
+  fs.mkdirSync(dir)
+  const home = path.join(dir, 'rh')
+  const env = { ...process.env, HOME: dir, REMOTE_HAND_HOME: home, REMOTE_HAND_NO_LAUNCHD: '1',
+    REMOTE_HAND_PORT: String(await port()), REMOTE_HAND_PANEL_PORT: String(await port()) }
+  const url = 'http://127.0.0.1:' + env.REMOTE_HAND_PANEL_PORT
+  const token = randomBytes(32).toString('hex')
+  const auth = { Authorization: 'Bearer ' + token }
+  let child
+  async function start() {
+    child = spawn(process.execPath, [cli, 'serve'], { cwd: dir, env, stdio: ['ignore', 'pipe', 'inherit'] })
+    await Promise.race([once(child.stdout, 'data'), once(child, 'exit').then(() => false)]).then(ok => assert.ok(ok))
+  }
+  async function stop(signal = 'SIGTERM') {
+    if (!child || child.exitCode !== null || child.signalCode) return
+    const exit = once(child, 'exit')
+    child.kill(signal)
+    await exit
+  }
+  function run(cwd, ...args) {
+    try {
+      return JSON.parse(execFileSync(process.execPath, [cli, ...args], { cwd, env, encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 32 << 20 }))
+    } catch (e) {
+      throw Error(e.stderr || e.message)
+    }
+  }
+  const tool = (cwd, name, args = {}) => run(cwd, 'hand_' + name, JSON.stringify(args))
+  function stdio(cwd, requests) {
+    const input = requests.map((req, id) => JSON.stringify({ jsonrpc: '2.0', id, ...req })).join('\n') + '\n'
+    const lines = execFileSync(process.execPath, [mcp], { cwd, env, input, encoding: 'utf8', maxBuffer: 32 << 20 })
+    return lines.trim().split('\n').map(line => JSON.parse(line)).sort((a, b) => a.id - b.id).map(r => r.result)
+  }
+  function request(data, headers = auth, route = '/v1', method = 'POST') {
+    return fetch(url + route, { method, headers: { 'Content-Type': 'application/json', ...headers },
+      body: method === 'GET' ? undefined : JSON.stringify(data) })
+  }
+  async function api(op, args = {}, code) {
+    const r = await request({ op, ...args }, op === 'claim' ? {} : auth)
+    const text = await r.text()
+    assert.equal(r.status, 200, text)
+    const result = JSON.parse(text)
+    assert.equal(result.code, code, text)
     return result.value
   }
-  async function serve(home, extra) {
-    const { child, lines } = processAt(t, tmp, home, process.execPath, [entry, 'serve'], extra)
-    assert.match((await lines.next()).value, /^ready /)
-    return async () => {
-      const exit = once(child, 'exit')
-      child.kill()
-      await exit
-    }
+  function setup(...flags) {
+    return run(dir, 'setup', ...flags)
   }
-  const stopHand = await serve(hand)
-  const stopBrain = await serve(brain)
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
-  const settings = { apiUrl, apiToken: token, local: String(b), remote: String(h), host: 'mini' }
-  return { tmp, hand, brain, repo, main, http, serve, stopHand, stopBrain, setup, settings }
+  return { home, dir, token, auth, start, stop, port: Number(env.REMOTE_HAND_PORT), url, setup, api,
+    request, run, tool, stdio, claim: () => api('claim', { token }) }
 }
 
-export { root, cli, env, git, port, processAt, fixture }
+export async function fixture(t) {
+  const dir = temporary(t)
+  const hand = await service(path.join(dir, 'hand'))
+  const brain = await service(path.join(dir, 'brain'))
+  const repo = path.join(dir, 'project')
+  fs.mkdirSync(repo)
+  git(repo, 'init', '-q')
+  write(repo, 'a', 'base\n')
+  git(repo, 'add', 'a')
+  git(repo, 'commit', '-qm', 'init')
+  for (const s of [hand, brain]) {
+    t.after(() => s.stop())
+    await s.start()
+    s.setup()
+    s.device = (await s.claim()).device
+  }
+  return { hand, brain, repo, dir }
+}
 
-export async function pair(t) {
-  const tmp = fs.realpathSync(fs.mkdtempSync('/tmp/krhp-'))
-  const read = name => fs.readFileSync(name, 'utf8')
-  const packets = []
-  const h = await port(), b = await port()
-  const bridge = async target => {
-    const proxy = http.createServer(async (req, res) => {
-      const drop = proxy.drop
-      proxy.drop = false
-      const data = []
-      for await (const part of req) data.push(part)
-      packets.push(Buffer.concat(data))
-      try {
-        const reply = await fetch('http://127.0.0.1:' + target, { method: 'POST', headers: { Connection: 'close' }, body: packets.at(-1) })
-        const bytes = Buffer.from(await reply.arrayBuffer())
-        packets.push(bytes)
-        if (drop) res.destroy()
-        else res.writeHead(reply.status).end(bytes)
-      } catch { res.destroy() }
-    }).listen(0, '127.0.0.1')
-    await once(proxy, 'listening')
-    t.after(() => proxy.close())
-    return proxy
+export async function pair({ hand, brain }, access = { level: 'full' }, tamper = false) {
+  const h = { hostId: 'brain-host', hostName: 'brain' }, b = { hostId: 'hand-host' }
+  const m1 = await hand.api('pairStart', { ...h, ...access })
+  // 模拟宿主中转时重新序列化对象。
+  m1.message = Object.fromEntries(Object.entries(m1.message).reverse())
+  const m2 = await brain.api('pairAccept', { ...b, ...m1 })
+  if (tamper) {
+    const bad = structuredClone(m2)
+    bad.message.reply.port++
+    await hand.api('pairComplete', { ...h, ...bad }, 'invalid')
   }
-  const forward = await bridge(h), reverse = await bridge(b)
-  const side = async (role, listen, proxy) => {
-    const home = path.join(tmp, role), api = await port()
-    const lock = path.join(home, 'serving')
-    const run = (...args) => execFileSync(process.execPath, [cli, ...args], {
-      cwd: tmp, env: { ...env(home), HOME: tmp }, encoding: 'utf8', stdio: 'pipe'
-    })
-    const setup = (...args) => run('setup', role, ...args)
-    const stop = async () => {
-      if (!fs.existsSync(lock)) return
-      process.kill(Number(read(lock)), 'SIGTERM')
-      for (let i = 0; i < 200 && fs.existsSync(lock); i++) await delay(20)
-      assert.ok(!fs.existsSync(lock))
-    }
-    const start = () => setup('--ports', String(listen), String(proxy.address().port), String(api))
-    const post = async (op, args = {}) => {
-      const token = read(home + '/api.token')
-      const response = await fetch('http://127.0.0.1:' + api + '/v1', { method: 'POST',
-        headers: { Connection: 'close', Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ op, ...args }) })
-      const output = await response.text()
-      assert.ok(!output.includes(token))
-      const { value, error } = JSON.parse(output)
-      if (error) throw Error(error)
-      return value
-    }
-    return { home, api, run, setup, start, stop, post, pid: () => read(lock), token: () => read(home + '/api.token') }
+  const { message, peer } = await hand.api('pairComplete', { ...h, ...m2 })
+  assert.equal(peer.id, brain.device.id)
+  if (tamper) {
+    const bad = structuredClone(message)
+    bad.access.level = 'full'
+    await brain.api('pairConfirm', { ...b, message: bad }, 'invalid')
   }
-  const hand = await side('hand', h, reverse), brain = await side('brain', b, forward)
-  t.after(async () => {
-    await Promise.all([hand.stop(), brain.stop()])
-    fs.rmSync(tmp, { recursive: true })
-  })
-  function repo(name) {
-    const root = path.join(tmp, name)
-    fs.mkdirSync(root)
-    git(root, 'init', '-b', 'main')
-    fs.writeFileSync(root + '/a', name)
-    git(root, 'add', 'a')
-    git(root, 'commit', '-m', 'init')
-    return root
-  }
-  return { hand, brain, tmp, forward, reverse, packets, repo }
+  const result = await brain.api('pairConfirm', { ...b, message })
+  assert.equal(result.peer.id, hand.device.id)
+  assert.deepEqual(result.peer.received, access)
+  await brain.api('tunnel', { peer: hand.device.id, localPort: hand.port })
+  return result.peer
 }
