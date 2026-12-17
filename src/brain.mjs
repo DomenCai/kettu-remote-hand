@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { setTimeout as delay } from 'node:timers/promises'
+import { setImmediate as yieldTurn, setTimeout as delay } from 'node:timers/promises'
 import { allowed, git } from './files.mjs'
 import { check, inside, size } from './state.mjs'
 import { details, diff, initialize, status, sync, validateSync } from './sync.mjs'
@@ -59,8 +59,11 @@ export function brain(state) {
     const actual = fs.realpathSync(cwd)
     return state.mirrors.find(m => inside(m.root, actual))
   }
-  function call(m, msg, timeout) {
-    return remote(state.peer(m.peer), { ...msg, root: m.handRoot, mirror: m.id }, timeout)
+  async function call(m, msg, timeout) {
+    const peer = state.peer(m.peer)
+    const value = await remote(peer, { ...msg, root: m.handRoot, mirror: m.id }, timeout)
+    check(state.peers.includes(peer), '配对已删除', 'revoked')
+    return value
   }
   function enqueue(m, args) {
     validateSync(args)
@@ -71,7 +74,8 @@ export function brain(state) {
     }
     const key = JSON.stringify([args.direction, args.paths])
     if (!args.resolution && q.pending.has(key)) return q.pending.get(key)
-    const task = q.tail.then(() => {
+    const task = q.tail.then(async () => {
+      await yieldTurn()
       if (!args.resolution) q.pending.delete(key)
       return sync(m, msg => call(m, msg), state.save, args)
     })
@@ -96,8 +100,8 @@ export function brain(state) {
     return { mirror, task }
   }
 
-  async function jobs(m, msg) {
-    const data = await call(m, msg, 15000)
+  async function jobs(m, msg, timeout = 15000) {
+    const data = await call(m, msg, timeout)
     const list = msg.op === 'jobs' ? data.jobs : [data]
     const others = state.jobs.filter(j => j.mirror !== m.id || (msg.op !== 'jobs' && j.job !== msg.job))
     for (const { job, command, started, status } of list) {
@@ -179,5 +183,15 @@ export function brain(state) {
     if (op === 'exec' && args.job === undefined) args.job = Date.now() + '-' + randomUUID()
     return jobs(m, { ...args, op })
   }
-  return { panel, tool }
+  async function running() {
+    const ids = new Set(state.jobs.map(j => j.mirror))
+    const active = await Promise.allSettled([...ids].map(id =>
+      jobs(state.mirrors.find(m => m.id === id), { op: 'jobs' }, 3000)))
+    const confirmed = [...ids].filter((_, i) => active[i].status === 'fulfilled')
+    return state.jobs.filter(j => confirmed.includes(j.mirror))
+  }
+  for (const m of state.mirrors) {
+    if (m.state === 'creating') enqueue(m, { trigger: 'agent', direction: 'pull' })
+  }
+  return { panel, tool, running }
 }

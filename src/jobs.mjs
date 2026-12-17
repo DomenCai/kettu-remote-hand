@@ -186,7 +186,7 @@ export async function jobRequest(c, request) {
       bytes -= oldest.size
     }
     const dir = cwd ? path.join(c.root, cwd) : c.root
-    check(fs.realpathSync(dir) === dir && fs.statSync(dir).isDirectory(), '命令目录无效或经过链接')
+    check(fs.existsSync(dir) && fs.realpathSync(dir) === dir && fs.statSync(dir).isDirectory(), '命令目录无效或经过链接')
     record = { peer: c.peer, root: c.root, mirror: c.mirror, command, job, digest, started: Date.now(),
       status: 'running', stdout: '', stderr: '', exit: null, signal: null, truncated: false }
     launch(c, record, login(command), dir, timeoutMs)

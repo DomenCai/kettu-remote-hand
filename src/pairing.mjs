@@ -4,7 +4,10 @@ import { gitRoot } from './files.mjs'
 
 const nonce = () => randomBytes(32).toString('hex')
 const label = s => typeof s === 'string' && s.length > 0 && s.length <= 512 && !/[\x00-\x1f]/.test(s)
-const proof = (key, step, data) => createHmac('sha256', key).update(step + JSON.stringify(data)).digest('hex')
+// remote.stream 中间层可以重排对象字段，握手只绑定 JSON 值。
+const canonical = data => JSON.stringify(data, (_, value) => object(value)
+  ? Object.fromEntries(Object.keys(value).sort().map(k => [k, value[k]])) : value)
+const proof = (key, step, data) => createHmac('sha256', key).update(step + canonical(data)).digest('hex')
 
 function verify(expected, actual) {
   check(typeof actual === 'string' && /^[a-f0-9]{64}$/.test(actual) &&
@@ -33,7 +36,7 @@ function derive(state, remote, m1, reply) {
   try {
     const publicKey = createPublicKey({ key: pub, type: 'spki', format: 'der' })
     const secret = diffieHellman({ privateKey: createPrivateKey(state.privateKey), publicKey })
-    return Buffer.from(hkdfSync('sha256', secret, hash(JSON.stringify([m1, reply])), 'remote-hand/v1', 32))
+    return Buffer.from(hkdfSync('sha256', secret, hash(canonical([m1, reply])), 'remote-hand/v1', 32))
   } catch {
     check(false, '设备公钥无效')
   }
@@ -80,7 +83,7 @@ export function pairing(state) {
     for (const [id, item] of pending) if (item.m1.expires < now) pending.delete(id)
     if (op === 'pairStart') {
       const access = grant(req)
-      const m1 = { ...hello(hostId), expires: now + 600000, grantHash: hash(JSON.stringify(access)) }
+      const m1 = { ...hello(hostId), expires: now + 600000, grantHash: hash(canonical(access)) }
       check(size(access) + 256 <= 16384, '授权项目过多')
       pending.set(hostId, { m1, access })
       return send(m1)
@@ -110,7 +113,7 @@ export function pairing(state) {
     }
     check(op === 'pairConfirm' && m2 && object(message.access) && Object.keys(message).length === 2)
     verify(proof(session.key, 'M3', [m1, m2, message.access]), message.proof)
-    check(hash(JSON.stringify(message.access)) === m1.grantHash, '授权内容不一致')
+    check(hash(canonical(message.access)) === m1.grantHash, '授权内容不一致')
     return { peer: add(hostId, m1, session.key, null, message.access) }
   }
 }

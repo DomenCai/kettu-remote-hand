@@ -9,8 +9,9 @@ export const maxFile = 16 << 20
 const excluded = /^(?:\.git.*|\.env.*|\.ssh|\.aws|\.gnupg|\.kube|\.docker|\.config|\.netrc|\.npmrc|\.yarnrc.*|\.pypirc|\.kettu.*|\.claude|\.codex|\.vscode|\.idea|node_modules|vendor|dist|build|target|coverage|\.venv|venv|__pycache__|\.next|\.cache|\.DS_Store|id_(rsa|ed25519|ecdsa|dsa).*|.*(?:secret|credential|password|token|private[-_]?key).*|.*\.(?:pem|key|p12|pfx|jks|keystore|kdbx|der|crt|mobileprovision|local))$/i
 
 export function allowed(name) {
-  return typeof name === 'string' && name.length <= 500 && Buffer.from(name).toString() === name && name.toLowerCase() !== 'claude.local.md' && name.split('/').every(part =>
-    part && part.trim() === part && !/[\x00-\x1f\x7f\\:]|[. ]$/u.test(part) && !excluded.test(part.normalize('NFKC')))
+  return typeof name === 'string' && name.length <= 500 && Buffer.from(name).toString() === name &&
+    name.toLowerCase() !== 'claude.local.md' && name.split('/').every(part =>
+      part && part.trim() === part && !/[\x00-\x1f\x7f\\:]|[. ]$/u.test(part) && !excluded.test(part.normalize('NFKC')))
 }
 
 export function git(root, args, input) {
@@ -37,6 +38,7 @@ export function gitRoot(input) {
   check(git(root, ['rev-parse', '--show-toplevel']).trimEnd() === root, '项目必须是 Git 工作树根目录')
   return root
 }
+
 export function same(a, b) {
   return a?.type === b?.type && a?.hash === b?.hash && a?.mode === b?.mode &&
     a?.size === b?.size && a?.target === b?.target
@@ -58,9 +60,13 @@ function parentDir(root, name, create = false) {
   let dir = root
   for (const part of name.split('/').slice(0, -1)) {
     dir = path.join(dir, part)
-    if (!stat(dir) && create) fs.mkdirSync(dir)
-    if (!stat(dir)) return null
-    if (!stat(dir).isDirectory() || stat(path.join(dir, '.git'))) return false
+    let st = stat(dir)
+    if (!st && create) {
+      fs.mkdirSync(dir)
+      st = stat(dir)
+    }
+    if (!st) return null
+    if (!st.isDirectory() || stat(path.join(dir, '.git'))) return false
   }
   return dir
 }
@@ -77,20 +83,25 @@ function linkTarget(root, file, target) {
 export function read(root, name, source = false) {
   const parent = parentDir(root, name)
   if (parent === false) return { entry: skipped }
-  const file = path.join(root, name)
-  const st = parent && stat(file)
+  if (!parent) return { entry: null }
+  return inspect(path.join(root, name), parent, source ? root : null)
+}
+
+function inspect(file, parent, sourceRoot) {
+  const st = stat(file)
   if (!st) return { entry: null }
   if (st.isSymbolicLink()) {
     const raw = fs.readlinkSync(file)
-    const target = source ? linkTarget(root, file, raw) : raw
+    const target = sourceRoot ? linkTarget(sourceRoot, file, raw) : raw
     return { entry: target ? { type: 'symlink', target } : skipped }
   }
   if (!st.isFile() || st.nlink !== 1) return { entry: skipped }
   if (st.size > maxFile) return { entry: { type: 'too_large' } }
+  check(fs.realpathSync(path.dirname(file)) === parent, '父目录已变化', 'conflict')
   const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
   try {
     const current = fs.fstatSync(fd)
-    check(current.ino === st.ino && current.dev === st.dev && fs.realpathSync(parent) === parent,
+    check(current.ino === st.ino && current.dev === st.dev && fs.realpathSync(path.dirname(file)) === parent,
       '读取时文件已变化', 'conflict')
     const bytes = fs.readFileSync(fd)
     if (!isUtf8(bytes) || bytes.includes(0)) return { entry: { type: 'binary', size: bytes.length }, bytes }
@@ -187,14 +198,20 @@ export function write(root, name, expected, next, bytes) {
       check(!path.isAbsolute(next.target) && inside(root, dest) && allowed(path.relative(root, dest)) &&
         parentDir(root, path.relative(root, dest)) !== false, '链接目标不安全', 'forbidden')
       if (fs.existsSync(dest)) check(linkTarget(root, path.join(parent, file), next.target), '链接越界', 'forbidden')
+      // macOS 的 link() 会跟随源链接，新增链接直接使用排他创建。
+      if (!expected) return fs.symlinkSync(next.target, file)
       fs.symlinkSync(next.target, temp)
     } else if (next) {
       fs.writeFileSync(temp, bytes, { flag: 'wx', mode: 0o600 })
     }
     try {
-      const current = read(parent, file).entry
+      const current = inspect(file, parent).entry
       check(same(current, expected), '写入时文件已变化：' + name, 'conflict')
-      if (next?.type === 'text') fs.chmodSync(temp, next.mode)
+      if (next?.type === 'text') {
+        // 已有文件只变更可执行位，保留源电脑的读写权限。
+        const mode = current?.type === 'text' ? (stat(file).mode & 0o666) | (next.mode & 0o111) : next.mode
+        fs.chmodSync(temp, mode)
+      }
       if (!next) {
         if (current) fs.unlinkSync(file)
       } else if (current) fs.renameSync(temp, file)

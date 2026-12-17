@@ -1,5 +1,5 @@
 import path from 'node:path'
-import { check, home } from './state.mjs'
+import { check, failure, home } from './state.mjs'
 import { allowed, content, gitRoot, ignored, read, scan, textEntry, tracked, write } from './files.mjs'
 import { jobRequest } from './jobs.mjs'
 
@@ -41,13 +41,20 @@ export function hand(peer, msg) {
     }
     const indexed = tracked(root)
     // 批内没有异步让出点，同根写请求在助手进程中串行完成。
-    for (const { path, expected, data, mode } of files) {
-      check(!expected || expected.type === 'text', '禁止覆盖二进制或链接', 'forbidden')
-      check(data !== null || indexed.has(path), '不能删除未跟踪文件', 'forbidden')
-      const bytes = data === null ? null : Buffer.from(data, 'base64')
-      write(root, path, expected, bytes && textEntry(bytes, mode), bytes)
+    let count = 0
+    try {
+      for (const { path, expected, data, mode } of files) {
+        check(!expected || expected.type === 'text', '禁止覆盖二进制或链接', 'forbidden')
+        check(data !== null || indexed.has(path), '不能删除未跟踪文件', 'forbidden')
+        const bytes = data === null ? null : Buffer.from(data, 'base64')
+        write(root, path, expected, bytes && textEntry(bytes, mode), bytes)
+        count++
+      }
+      return { count }
+    } catch (e) {
+      // 后续文件 CAS 失败时，也要确认并记录已经完成的写入。
+      return { count, ...failure(e) }
     }
-    return {}
   }
   check(['exec', 'jobs', 'wait', 'cancel'].includes(op) && /^[a-z0-9-]{8,32}$/.test(msg.mirror))
   check(full || project.exec, '该项目未开放命令执行', 'forbidden')

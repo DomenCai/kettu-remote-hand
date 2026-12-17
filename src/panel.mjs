@@ -20,7 +20,7 @@ export function panel(state, mirrors) {
       state.save()
       return { device: state.device }
     }
-    if (op === 'overview') return overview(state)
+    if (op === 'overview') return { ...overview(state), jobs: await mirrors.running() }
     if (['pairStart', 'pairAccept', 'pairComplete', 'pairConfirm', 'grant', 'revoke', 'forget'].includes(op))
       return pair(msg)
     if (op === 'tunnel') {
@@ -46,6 +46,7 @@ export function panel(state, mirrors) {
         return { ...peer.check, level: null }
       }
     }
+    check(['mirrorCreate', 'mirror', 'syncLog', 'fileDiff', 'sync', 'syncPath', 'autoSync', 'jobs', 'job', 'cancel'].includes(op), '未知操作')
     return mirrors.panel(msg)
   }
 

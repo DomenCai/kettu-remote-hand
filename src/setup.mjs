@@ -4,7 +4,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawn, spawnSync } from 'node:child_process'
 import { setTimeout as delay } from 'node:timers/promises'
-import { check, home, panelPort, port, prepareHome } from './state.mjs'
+import { check, home, object, panelPort, port, prepareHome } from './state.mjs'
 import { control } from './wire.mjs'
 
 const cli = fileURLToPath(new URL('./cli.mjs', import.meta.url))
@@ -76,6 +76,15 @@ export async function setup(reset = false) {
   check(false, '助手启动失败，请检查 ' + log, 'offline')
 }
 
+export const fields = {
+  setup: [], mirror: ['peer', 'handRoot', 'name'], info: [], status: [], sync: ['direction', 'paths'],
+  diff: ['path'], resolve: ['path', 'keep', 'content'], view: ['path'],
+  exec: ['command', 'cwd', 'timeoutMs', 'waitMs', 'job'], wait: ['job', 'waitMs', 'stdoutOffset', 'stderrOffset'],
+  cancel: ['job'], jobs: []
+}
+
 export function invoke(tool, args) {
+  check(Object.hasOwn(fields, tool) && object(args) && Object.keys(args).every(key => fields[tool].includes(key)),
+    '工具名或参数无效')
   return tool === 'setup' ? setup() : control('tool', { tool, args })
 }

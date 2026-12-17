@@ -35,6 +35,9 @@ function decide(base, local, hand, tracked) {
 }
 
 async function compare(m, call, base) {
+  // 镜像目录被移走又重建时，空目录不能被视为用户删除了所有文件。
+  check(fs.lstatSync(path.join(m.root, '.git'), { throwIfNoEntry: false })?.isDirectory(),
+    '镜像仓库已移走或损坏，停止同步', 'not_found')
   const local = scan(m.root, base.keys())
   const known = [...new Set([...local.keys(), ...base.keys()])]
   const result = await call({ op: 'scan', known })
@@ -50,9 +53,25 @@ async function compare(m, call, base) {
     if (h?.type === 'binary') binary++
     if (['skipped', 'too_large'].includes(h?.type) || b?.type === 'skipped') skipped++
     const action = decide(base.get(path), b, h, tracked.has(path))
-    if (action) rows.push({ path, ...action, local: b, hand: h, tracked: tracked.has(path) })
+    if (action) rows.push({ path, ...action, local: b, hand: h })
   }
-  return { rows, binary, skipped, root: result.root }
+  return { rows, binary, skipped, root: result.root, local, hand }
+}
+
+// 两边各自未超限，合并后仍可能超限。写入前按实际同步范围核算。
+function checkCapacity(entries, rows, direction) {
+  let count = entries.size
+  let total = 0
+  const bytes = entry => entry?.type === 'text' ? entry.size : 0
+  for (const entry of entries.values()) total += bytes(entry)
+  for (const row of rows) {
+    if (row.state !== direction) continue
+    const old = entries.get(row.path)
+    const next = direction === 'push' ? row.local : row.hand?.type === 'binary' ? null : row.hand
+    count += Number(!!next) - Number(!!old)
+    total += bytes(next) - bytes(old)
+  }
+  check(total <= 256 << 20 && count <= 20000, '同步后项目将超过 256 MiB 或 20000 个文件')
 }
 
 const change = ({ path, state, reason }) => reason ? { path, state, reason } : { path, state }
@@ -82,9 +101,13 @@ async function download(call, rows) {
   return data.map(s => s === null ? null : Buffer.from(s, 'base64'))
 }
 
-const upload = (call, files) => call({ op: 'write', files: files.map(({ path, hand, next, bytes }) => ({
-  path, expected: hand, mode: next?.mode, data: bytes?.toString('base64') ?? null
-})) })
+async function upload(call, files, written) {
+  const result = await call({ op: 'write', files: files.map(({ path, hand, next, bytes }) => ({
+    path, expected: hand, mode: next?.mode, data: bytes?.toString('base64') ?? null
+  })) })
+  for (const file of files.slice(0, result.count)) written?.(file)
+  check(!result.error, result.error, result.code)
+}
 
 function snapshot(m, paths) {
   try {
@@ -115,7 +138,7 @@ async function resolve(m, call, row, args, advance) {
     bytes = content(m.root, path, local)
   } else {
     next = hand
-    ;[bytes] = await download(call, [row])
+    bytes = (await download(call, [row]))[0]
   }
   if (keep !== 'hand') await upload(call, [{ ...row, next, bytes }])
   if (keep !== 'mirror') write(m.root, path, local, next, bytes)
@@ -142,20 +165,19 @@ export async function sync(m, call, save, { trigger, direction, paths, resolutio
   }
   let error
   try {
-    const { rows, binary, skipped, root } = await compare(m, call, base)
+    const { rows, binary, skipped, root, local, hand } = await compare(m, call, base)
     m.handRoot = root
     data.changes = rows.filter(r => r.state !== 'advance').map(change)
     m.counts = { push: 0, pull: 0, conflict: 0, notWritten: 0, binary, skipped }
-    for (const row of data.changes) m.counts[row.state]++
     const selected = rows.filter(r => !paths || paths.some(p => r.path === p || r.path.startsWith(p + '/')))
     if (resolution) {
       const row = selected.find(r => r.path === resolution.path)
       await resolve(m, call, row, resolution, advance)
       if (resolution.keep !== 'hand') entry.pushed.push(row.path)
       if (resolution.keep !== 'mirror') entry.pulled.push(row.path)
-      m.counts.conflict--
-      data.changes = data.changes.filter(r => r.path !== row.path)
     } else {
+      if (direction !== 'push') checkCapacity(local, selected, 'pull')
+      if (direction !== 'pull') checkCapacity(hand, selected, 'push')
       for (const r of selected) {
         if (r.state === 'conflict') entry.conflicts.push(r.path)
         if (r.state === 'notWritten') entry.notWritten.push(r.path)
@@ -175,11 +197,10 @@ export async function sync(m, call, save, { trigger, direction, paths, resolutio
       const pushes = selected.filter(r => r.state === 'push' && direction !== 'pull')
       for (const batch of batches(pushes, 'local')) {
         const files = batch.map(r => ({ ...r, next: r.local, bytes: content(m.root, r.path, r.local) }))
-        await upload(call, files)
-        for (const f of files) {
+        await upload(call, files, f => {
           advance(f.path, f.next, f.bytes)
           entry.pushed.push(f.path)
-        }
+        })
       }
     }
     entry.ok = true
@@ -188,6 +209,11 @@ export async function sync(m, call, save, { trigger, direction, paths, resolutio
     error = e
     entry.error = failure(e).error
   }
+  // 面板展示比对后仍待处理的路径，已推拉的路径只进日志。
+  const synced = new Set(done)
+  data.changes = data.changes.filter(r => !synced.has(r.path))
+  for (const key of ['push', 'pull', 'conflict', 'notWritten']) m.counts[key] = 0
+  for (const row of data.changes) m.counts[row.state]++
   let left = 200
   for (const key of ['conflicts', 'notWritten', 'pushed', 'pulled']) {
     if (entry[key].length > left) entry.truncated = true
@@ -207,6 +233,7 @@ export async function sync(m, call, save, { trigger, direction, paths, resolutio
   if (error) throw error
   return entry
 }
+
 function patch(m, name, label, base, next, bytes) {
   const header = '--- 基线/' + name + '\n+++ ' + label + '/' + name + '\n'
   if (same(base, next)) return header

@@ -1,6 +1,6 @@
 import { createInterface } from 'node:readline'
 import { version } from './state.mjs'
-import { invoke } from './setup.mjs'
+import { fields, invoke } from './setup.mjs'
 
 const descriptions = {
   setup: '安装或修复本机助手，打开十分钟面板认领窗口。',
@@ -15,12 +15,6 @@ const descriptions = {
   wait: '按 job 查询，续读传上次 next 的偏移。running 可继续等，more 表示还有日志。',
   cancel: '终止本镜像指定命令的进程组。',
   jobs: '列出本镜像近期命令及状态，用于断线找回。'
-}
-const fields = {
-  setup: [], mirror: ['peer', 'handRoot', 'name'], info: [], status: [], sync: ['direction', 'paths'],
-  diff: ['path'], resolve: ['path', 'keep', 'content'], view: ['path'],
-  exec: ['command', 'cwd', 'timeoutMs', 'waitMs', 'job'], wait: ['job', 'waitMs', 'stdoutOffset', 'stderrOffset'],
-  cancel: ['job'], jobs: []
 }
 const required = { mirror: ['handRoot'], diff: ['path'], resolve: ['path', 'keep'], view: ['path'],
   exec: ['command'], wait: ['job'], cancel: ['job'] }
