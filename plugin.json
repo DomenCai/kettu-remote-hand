@@ -2,46 +2,49 @@
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "kettu-remote-hand",
   "displayName": "Remote Hand",
-  "version": "0.4.0",
-  "description": "通过已配对电脑管理常驻镜像和独立任务，预览单个文件后确认写回。",
+  "version": "0.5.0",
+  "description": "在另一台已配对电脑上用本地镜像改项目，自动与源电脑同步，测试、构建和 Git 回源电脑执行。",
   "extensions": {
     "sh.kettu": {
       "format": 1,
       "api": 1,
       "script": "./sh.kettu/main.js",
-      "permissions": ["remote.hosts", "remote.forward", "sessions.summary", "tools", "network.custom"],
-      "events": ["session.started", "session.turnEnded", "session.toolFinished"],
+      "permissions": ["remote.hosts", "remote.forward", "remote.stream", "sessions.summary", "prompt.attach", "tools", "network.custom"],
+      "events": ["session.started", "session.beforeSend", "session.turnEnded"],
       "actions": [
         { "id": "open", "title": { "en": "Remote Hand", "zh-CN": "远程助手" }, "icon": "globe" }
       ],
       "tools": [
         {
           "name": "ensure_tunnel",
-          "description": "核对本机已配置的 Remote Hand 隧道，自动模式下按需连接。尊重手动暂停和重试间隔，不检查助手。",
+          "description": "为本机可用的每台源电脑建立或复用隧道，返回各电脑的连接状态。镜像会话里 hand_* 工具报连接失败时先调用它。",
           "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         }
       ],
       "settings": [
-        { "key": "apiToken", "type": "secret", "title": "本机助手面板令牌", "description": "双击 RemoteHand.command，复制本机面板密钥后在此粘贴一次。不要填邀请码或对端密钥。" },
-        { "key": "host", "type": "string", "title": "高级 · 旧版对端 ID（留空，面板选电脑）" },
-        { "key": "local", "type": "string", "title": "高级 · 本地隧道端口 peerPort（可留默认）", "default": "43802" },
-        { "key": "remote", "type": "string", "title": "高级 · 对端助手端口 port（可留默认）", "default": "43801" },
-        { "key": "apiUrl", "type": "url", "default": "http://127.0.0.1:43803", "title": "高级 · 本机助手地址（可留默认）", "description": "仅自定义端口时按 RemoteHand.command 输出填写。旧值为空时请填 http://127.0.0.1:43803，勿填隧道地址。" }
+        {
+          "key": "apiUrl",
+          "type": "url",
+          "required": true,
+          "title": "本机助手地址",
+          "description": "填 http://127.0.0.1:43813 并保存。首次使用前在任意会话让 agent 调用 hand_setup 安装本机助手，它也可以用 change_settings 帮你保存这一项。"
+        }
       ],
       "views": [
-        { "id": "tunnels", "kind": "actions", "title": { "en": "Remote Hand", "zh-CN": "远程助手" }, "pane": true },
-        { "id": "pair", "kind": "form", "title": { "en": "Pair project", "zh-CN": "配对新项目" } },
-        { "id": "ticket", "kind": "detail", "title": { "en": "Invitation", "zh-CN": "一次性邀请" } },
-        { "id": "pending", "kind": "list", "title": { "en": "Pending", "zh-CN": "待完成配对" } },
+        { "id": "home", "kind": "list", "title": { "en": "Remote Hand", "zh-CN": "远程助手" }, "pane": true },
+        { "id": "overview", "kind": "list", "title": { "en": "Status", "zh-CN": "状态" }, "page": true },
+        { "id": "pair", "kind": "form", "title": { "en": "Pair a computer", "zh-CN": "配对电脑" } },
+        { "id": "peer", "kind": "detail", "title": { "en": "Computer", "zh-CN": "电脑详情" } },
+        { "id": "grant", "kind": "form", "title": { "en": "Access", "zh-CN": "修改授权" } },
+        { "id": "grants", "kind": "list", "title": { "en": "Projects", "zh-CN": "授权项目" } },
+        { "id": "take", "kind": "form", "title": { "en": "Mirror a project", "zh-CN": "接手项目" } },
+        { "id": "mirror", "kind": "detail", "title": { "en": "Mirror", "zh-CN": "镜像" } },
+        { "id": "changes", "kind": "list", "title": { "en": "Changes", "zh-CN": "文件变化" } },
+        { "id": "diff", "kind": "detail", "title": { "en": "Diff", "zh-CN": "文件差异" } },
+        { "id": "log", "kind": "list", "title": { "en": "Sync log", "zh-CN": "同步日志" } },
+        { "id": "entry", "kind": "detail", "title": { "en": "Sync", "zh-CN": "同步记录" } },
         { "id": "jobs", "kind": "list", "title": { "en": "Commands", "zh-CN": "命令记录" } },
-        { "id": "job", "kind": "detail", "title": { "en": "Result", "zh-CN": "命令结果" } },
-        { "id": "hosts", "kind": "list", "title": { "en": "Paired computers", "zh-CN": "已配对电脑" } },
-        { "id": "projects", "kind": "list", "title": { "en": "Projects", "zh-CN": "项目绑定" } },
-        { "id": "project", "kind": "detail", "title": { "en": "Mirror mode", "zh-CN": "镜像模式" } },
-        { "id": "tasks", "kind": "list", "title": { "en": "Tasks", "zh-CN": "任务列表" } },
-        { "id": "task", "kind": "detail", "title": { "en": "Task path", "zh-CN": "任务路径" } },
-        { "id": "changes", "kind": "list", "title": { "en": "Changes", "zh-CN": "差异与冲突" } },
-        { "id": "preview", "kind": "detail", "title": { "en": "File preview", "zh-CN": "单文件预览" } }
+        { "id": "job", "kind": "detail", "title": { "en": "Command", "zh-CN": "命令结果" } }
       ]
     }
   }
