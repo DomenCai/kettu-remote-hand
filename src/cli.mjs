@@ -53,8 +53,10 @@ async function serve() {
     if (op === 'hello') return { pid: process.pid }
     if (op === 'status') return overview(state)
     if (op === 'setup') {
+      // 用户主动安装总是打开认领窗口：重装插件后面板令牌丢了，要能让新面板认领并替换旧令牌。
+      // MCP 自动修复（open: false）只在从未认领时打开。
       if (args.reset) state.tokenHash = null
-      if (!state.tokenHash) state.claimUntil = Date.now() + 600000
+      if (args.open || !state.tokenHash) state.claimUntil = Date.now() + 600000
       state.save()
       const apiUrl = 'http://' + host + ':' + panelPort
       return { device: state.device, status: 'running', apiUrl,

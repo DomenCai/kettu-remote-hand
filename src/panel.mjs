@@ -14,7 +14,8 @@ export function panel(state, mirrors) {
     const { op } = msg
     if (op === 'claim') {
       check(typeof msg.token === 'string' && tokenPattern.test(msg.token), '令牌格式无效')
-      check(!state.tokenHash && Date.now() < state.claimUntil, '面板已认领或窗口已关闭', 'forbidden')
+      // 窗口内认领替换旧令牌，认领一次即关闭窗口。
+      check(Date.now() < state.claimUntil, '认领窗口已关闭', 'forbidden')
       state.tokenHash = hash(msg.token)
       state.claimUntil = 0
       state.save()

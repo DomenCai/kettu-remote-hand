@@ -12,8 +12,15 @@ test('认领窗口、令牌重置、认证边界和状态权限', async t => {
   assert.equal(s.setup().apiUrl, s.url)
   const { device } = await s.claim()
   assert.match(device.id, /^[a-f0-9]{32}$/)
+  // 认领一次即关窗；再次安装重新开窗，新面板认领会替换旧令牌（重装插件后面板令牌会丢）。
+  await s.api('claim', { token: 'b'.repeat(64) }, 'forbidden')
   s.setup()
+  const fresh = await s.request({ op: 'claim', token: 'c'.repeat(64) }, {})
+  assert.equal((await fresh.json()).value.device.id, device.id)
+  assert.equal((await s.request({ op: 'overview' })).status, 403)
   await s.api('claim', { token: s.token }, 'forbidden')
+  s.setup()
+  await s.claim()
   assert.equal(read(s.home, 'state.json').includes(s.token), false)
   for (const [headers, url, method] of [[{}], [{ ...s.auth, Origin: '' }], [s.auth, '/'], [s.auth, '/v1', 'GET'],
     [{ Authorization: 'Bearer ' + '0'.repeat(64) }]]) {

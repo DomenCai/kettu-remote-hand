@@ -1,4 +1,4 @@
-# Kettu Remote Hand 0.5.1
+# Kettu Remote Hand 0.5.2
 
 用另一台电脑上的 Claude 或 Codex 账号，改这台电脑上的项目。
 
@@ -57,7 +57,7 @@
 ## 排错
 
 - **面板显示「本机助手未就绪」。** 点「安装本机助手」，按页面说明再装一次。安装是幂等的，会修复 LaunchAgent 并重启助手。
-- **面板提示认领窗口已关闭。** 再装一次即可重新打开窗口，10 分钟内刷新面板。重装本机助手后，可在终端命令里把 `setup` 换成 `setup --reset-panel`，作废旧令牌并重新打开窗口。
+- **面板提示认领窗口已关闭。** 常见于重装插件后：面板的令牌丢了，助手还记着旧令牌。按「安装本机助手」页再装一次，会重新打开 10 分钟的认领窗口，窗口内新面板的认领会替换旧令牌。想立刻作废旧令牌，在终端命令里把 `setup` 换成 `setup --reset-panel`。
 - **配对停在「等待对方」。** 确认对方电脑在线、Kettu 开着，且从同一 GitHub 来源安装并启用了本插件。看对方面板首页有没有「收到…的配对邀请」，失败时那里会写原因。之后在本机点「清除提示」，重新配对。
 - **`hand_*` 报连接失败。** 先调用 `kettu_remote_hand__ensure_tunnel({})`。仍失败时，打开面板看对方是否在线、自检是否通过。两台电脑的时钟需同步（误差在 60 秒内）。
 - `node src/cli.mjs status` 显示本机助手状态。
@@ -106,9 +106,9 @@ npm run bundle                    # 生成 dist/remote-hand/ 独立插件目录
 
 `{"op":"claim","token":"<64 hex>"}`
 
-- 仅当本机尚未有已认领令牌、且认领窗口开放时成功，返回 `{"value":{"device":{"id","name"}}}`；助手只保存 token 的 SHA-256。
-- 认领窗口由 `hand_setup` 或 `node src/cli.mjs setup` 打开，10 分钟；`node src/cli.mjs setup --reset-panel` 作废已认领令牌并重新打开窗口。
-- 窗口关闭或已被认领：`{"error":"…","code":"forbidden"}`（HTTP 200）。
+- 认领窗口开放时成功，替换已有令牌（旧令牌随即失效），返回 `{"value":{"device":{"id","name"}}}`，窗口随即关闭；助手只保存 token 的 SHA-256。
+- 认领窗口 10 分钟，由 `hand_setup` 或 `node src/cli.mjs setup` 打开（每次都开）；MCP 启动时的自动修复只在从未认领时打开。`node src/cli.mjs setup --reset-panel` 另外立即作废已认领令牌。
+- 窗口关闭：`{"error":"…","code":"forbidden"}`（HTTP 200）。
 
 #### overview
 
@@ -116,7 +116,7 @@ npm run bundle                    # 生成 dist/remote-hand/ 独立插件目录
 
 ```json
 {
-  "version": "0.5.1",
+  "version": "0.5.2",
   "device": { "id": "…", "name": "MacMini" },
   "peers": [{
     "id": "<对端设备 id>",

@@ -1,6 +1,6 @@
 // Remote Hand 面板脚本：认领本机助手、维护到源电脑的隧道、转交配对消息、
 // 按会话事件触发同步，并只读展示配对、镜像、同步日志和命令。接口见 README「面板接口」。
-const version = '0.5.1'
+const version = '0.5.2'
 const channel = 'remote-hand'
 const recheck = 60000
 const pairTtl = 600000
@@ -21,9 +21,10 @@ const claimHint = '本机助手的认领窗口已关闭。点「安装本机助�
 
 // 安装本机助手的两种方式。命令按插件名和版本号找到 Kettu 里本版本的目录，升级后版本目录名会变，不能写死。
 const installPrompt = '请调用 Remote Hand 插件的 hand_setup 工具，安装并启动本机远程助手，完成后告诉我结果。'
-const installCommand = 'ls -td "$HOME/Library/Application Support/Kettu/marketplace/kettu-plugins"/*/v-*/ | while IFS= read -r d; do ' +
+// 整条包在子 shell 里：zsh 在当前 shell 执行管道最后一段，裸 exit 会关掉用户的终端。
+const installCommand = '(ls -td "$HOME/Library/Application Support/Kettu/marketplace/kettu-plugins"/*/v-*/ | while IFS= read -r d; do ' +
   'grep -q \'"name": "kettu-remote-hand"\' "$d/plugin.json" && grep -q \'"version": "' + version + '"\' "$d/plugin.json" && ' +
-  '{ node "${d}src/cli.mjs" setup; exit 0; }; done || echo "没找到 Remote Hand ' + version + '，请确认已在 Kettu 安装并启用本插件"'
+  '{ node "${d}src/cli.mjs" setup; exit 0; }; done || echo "没找到 Remote Hand ' + version + '，请确认已在 Kettu 安装并启用本插件")'
 
 // ---------- 本机助手 ----------
 

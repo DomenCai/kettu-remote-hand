@@ -11,7 +11,7 @@ function assistant(device) {
       a.ops.push(op === 'claim' ? { op } : body)
       const peer = id => a.peers.find(p => p.id === id)
       switch (op) {
-        case 'overview': return { value: { version: '0.5.1', device: a.device, peers: a.peers, mirrors: a.mirrors, jobs: a.jobs } }
+        case 'overview': return { value: { version: '0.5.2', device: a.device, peers: a.peers, mirrors: a.mirrors, jobs: a.jobs } }
         case 'pairStart':
           if (a.peers.some(p => p.hostId === body.hostId)) return { error: 'already paired', code: 'invalid' }
           a.pending = body
@@ -116,7 +116,7 @@ test('认领窗口关闭或助手未运行时给出设置提示', async () => {
   // 安装页：发给 agent 的一段话和按本版本查找插件目录的终端命令，都放在带复制按钮的代码块里。
   const install = await pc.data('install')
   assert.match(install.body, /```text\n[^`]*hand_setup[^`]*\n```/)
-  assert.match(install.body, /```sh\nls -td [^`]*"version": "0\.5\.1"[^`]*src\/cli\.mjs" setup[^`]*\n```/)
+  assert.match(install.body, /```sh\n\(ls -td [^`]*"version": "0\.5\.2"[^`]*src\/cli\.mjs" setup[^`]*\)\n```/)
   assert.match((await pc.act('install', 'check')).error, /安装本机助手/)
   pc.helperDown = false
   pc.helper.window = true

@@ -59,7 +59,7 @@ async function launchAgent() {
 
 const ready = () => control('hello').then(() => true, () => false)
 
-export async function setup(reset = false) {
+export async function setup(reset = false, open = true) {
   check(Number(process.versions.node.split('.')[0]) >= 22, '需要 Node 22 或更高版本')
   check(spawnSync('git', ['--version']).status === 0, '请先安装 Git')
   prepareHome()
@@ -75,7 +75,7 @@ export async function setup(reset = false) {
     }
   } else await launchAgent()
   for (let i = 0; i < 150; i++) {
-    if (await ready()) return control('setup', { reset })
+    if (await ready()) return control('setup', { reset, open })
     await delay(100)
   }
   check(false, '助手启动失败，请检查 ' + log, 'offline')
@@ -87,7 +87,7 @@ export async function repair() {
   if (process.env.REMOTE_HAND_NO_LAUNCHD === '1' || process.platform !== 'darwin') return
   const current = fs.existsSync(agentFile) && fs.readFileSync(agentFile, 'utf8').includes('<string>' + escape(cli) + '</string>')
   if (current && await ready()) return
-  await setup()
+  await setup(false, false)
 }
 
 export const fields = {
