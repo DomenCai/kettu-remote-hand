@@ -3,8 +3,7 @@ import path from 'node:path'
 import os from 'node:os'
 import { spawn } from 'node:child_process'
 import { once, EventEmitter } from 'node:events'
-import { check, hash } from './files.mjs'
-import { saveJSON } from './state.mjs'
+import { check, hash, saveJSON } from './state.mjs'
 
 const active = new Map()
 const pattern = /^\d{13}-[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/
@@ -13,20 +12,20 @@ const page = 16384
 const lifetime = 86400000
 const isJob = id => typeof id === 'string' && pattern.test(id)
 const file = (home, id) => path.join(home, id + '.job')
-export const busy = c => active.has(c.root)
+const busy = c => active.has(c.root)
 let stopping = false
 
-export function validateJob({ op, job, command, cwd, timeoutMs, waitMs, stdoutOffset, stderrOffset }) {
-  check(isJob(job), 'invalid job')
+function validateJob({ op, job, command, cwd, timeoutMs, waitMs, stdoutOffset, stderrOffset }) {
+  check(isJob(job), '任务 ID 无效')
   if (op === 'exec') {
     check(typeof command === 'string' && command.trim() && !command.includes('\0') &&
-      Buffer.byteLength(command) <= 32768, 'invalid command')
+      Buffer.byteLength(command) <= 32768, '命令无效')
     check(cwd === undefined || (typeof cwd === 'string' && cwd.length <= 500 &&
-      !/[\\\x00-\x1f]/.test(cwd) && cwd.split('/').every(p => p && p !== '..' && p !== '.')), 'invalid cwd')
+      !/[\\\x00-\x1f]/.test(cwd) && cwd.split('/').every(p => p && p !== '..' && p !== '.')), '命令目录无效或经过链接')
   }
   for (const [value, min, max] of [[timeoutMs, 1, 1800000], [waitMs, 0, 5000],
     [stdoutOffset, 0, maxLog], [stderrOffset, 0, maxLog]]) {
-    check(value === undefined || (Number.isInteger(value) && value >= min && value <= max), 'invalid duration or offset')
+    check(value === undefined || (Number.isInteger(value) && value >= min && value <= max), '时长或日志偏移无效')
   }
 }
 
@@ -72,8 +71,8 @@ function login(command) {
 }
 
 function launch(c, record, { argv, env }, dir, timeoutMs) {
-  const target = record.job && file(c.home, record.job)
-  if (target) fs.writeFileSync(target, JSON.stringify(record), { flag: 'wx', mode: 0o600, flush: true })
+  const target = file(c.home, record.job)
+  fs.writeFileSync(target, JSON.stringify(record), { flag: 'wx', mode: 0o600, flush: true })
   const child = spawn(argv[0], argv.slice(1), {
     cwd: dir, env, detached: true, stdio: ['ignore', 'pipe', 'pipe']
   })
@@ -106,8 +105,7 @@ function launch(c, record, { argv, env }, dir, timeoutMs) {
   active.set(c.root, { record, stop, events })
   for (const key of ['stdout', 'stderr']) {
     const stream = child[key]
-    const limit = target ? maxLog : 65536
-    let remaining = limit
+    let remaining = maxLog
     stream.setEncoding('utf8')
     stream.on('data', text => {
       if (remaining) {
@@ -143,72 +141,53 @@ function launch(c, record, { argv, env }, dir, timeoutMs) {
     record.status = reason ?? (failed ? 'failed' : 'exited')
     record.exit = failed ? null : exit
     record.signal = signal
-    if (target) {
-      try { saveJSON(target, record) } catch { record.status = 'unknown' }
-    }
+    try { saveJSON(target, record) } catch { record.status = 'unknown' }
     events.emit('done')
   })
   return events
 }
 
 function chunk(text, offset = 0) {
-  check(offset <= text.length && !/[\udc00-\udfff]/.test(text.charAt(offset)), 'invalid log offset')
+  check(offset <= text.length && !/[\udc00-\udfff]/.test(text.charAt(offset)), '日志偏移无效')
   return text.slice(offset, offset + page).replace(/[\ud800-\udbff]$/, '')
 }
 
-export async function jobRequest(c, request, verify) {
-  const { task, op, job, command, cwd, timeoutMs = 300000, waitMs = op === 'wait' ? 0 : 500,
+export async function jobRequest(c, request) {
+  const { op, job, command, cwd, timeoutMs = 300000, waitMs = op === 'wait' ? 0 : 500,
     stdoutOffset = 0, stderrOffset = 0 } = request
-  if (op === 'run') {
-    check(typeof command === 'string' && Object.hasOwn(c.commands ?? {}, command), 'command denied')
-    const argv = c.commands[command]
-    check(Array.isArray(argv) && argv.length && argv.every(s => typeof s === 'string') &&
-      path.isAbsolute(argv[0]), 'bad command config')
-    check(!stopping && !busy(c) && active.size < 4, 'Hand busy, check running job')
-    verify()
-    const result = { stdout: '', stderr: '' }
-    const env = { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LANG: 'en_US.UTF-8' }
-    await once(launch(c, result, { argv, env }, c.root, 15000), 'done')
-    check(result.status === 'exited', 'command failed or timed out, check Hand before retrying')
-    const { exit, signal, stdout, stderr } = result
-    if (result.truncated) return result
-    return { exit, signal, stdout, stderr }
-  }
-  check(c.role === 'hand' && c.trustedExec === true, 'trusted execution disabled, configure trust on Hand')
   if (op === 'jobs') {
     const jobs = []
     for (const { target } of history(c.home)) {
-      const { project, root, task: owner, started, job, status, exit, signal } = JSON.parse(fs.readFileSync(target, 'utf8'))
-      if (project !== c.project || root !== c.root || owner !== task) continue
+      const { peer, root, mirror, command, started, job, status, exit, signal } = JSON.parse(fs.readFileSync(target, 'utf8'))
+      if (peer !== c.peer || root !== c.root || mirror !== c.mirror) continue
       const live = active.get(root)?.record.job === job
-      jobs.push({ job, started, exit, signal, status: !live && status === 'running' ? 'unknown' : status })
+      jobs.push({ job, command, started, exit, signal, status: !live && status === 'running' ? 'unknown' : status })
     }
-    return { task, jobs }
+    return { jobs }
   }
-  check(isJob(job), 'invalid job')
+  validateJob(request)
   const target = file(c.home, job)
   const digest = hash(JSON.stringify([command, cwd, timeoutMs]))
   let record
   if (fs.existsSync(target)) {
     record = JSON.parse(fs.readFileSync(target, 'utf8'))
-    check(record.project === c.project && record.task === task && record.root === c.root, 'wrong job owner')
-    if (op === 'exec') check(record.digest === digest, 'job already used for another command')
+    check(record.peer === c.peer && record.mirror === c.mirror && record.root === c.root, '无权读取该任务', 'forbidden')
+    if (op === 'exec') check(record.digest === digest, '任务 ID 已被其他命令使用', 'conflict')
   } else {
     check(op === 'exec' && Math.abs(Date.now() - Number(job.slice(0, 13))) <= 60000,
-      'unknown or expired job, check Hand before any new execution')
-    check(!stopping && !busy(c) && active.size < 4, 'Hand busy, check running job')
+      '任务不存在或已过期，请先检查源电脑', 'not_found')
+    check(!stopping && !busy(c) && active.size < 4, '源电脑正在执行其他任务', 'busy')
     const records = history(c.home)
     let bytes = records.reduce((sum, r) => sum + r.size, 0)
     while (records.length >= 256 || bytes > 128 << 20) {
       const oldest = records.pop()
-      check(Date.now() - oldest.started > 120000, 'job history full, try later')
+      check(Date.now() - oldest.started > 120000, '任务历史已满，请稍后再试', 'busy')
       fs.unlinkSync(oldest.target)
       bytes -= oldest.size
     }
     const dir = cwd ? path.join(c.root, cwd) : c.root
-    check(fs.realpathSync(dir) === dir && fs.statSync(dir).isDirectory(), 'invalid cwd')
-    verify()
-    record = { project: c.project, root: c.root, task, job, digest, started: Date.now(),
+    check(fs.realpathSync(dir) === dir && fs.statSync(dir).isDirectory(), '命令目录无效或经过链接')
+    record = { peer: c.peer, root: c.root, mirror: c.mirror, command, job, digest, started: Date.now(),
       status: 'running', stdout: '', stderr: '', exit: null, signal: null, truncated: false }
     launch(c, record, login(command), dir, timeoutMs)
   }
@@ -217,7 +196,7 @@ export async function jobRequest(c, request, verify) {
     record = live.record
     if (op === 'cancel') live.stop('cancelled')
     if (waitMs) {
-      check(live.events.listenerCount('done') < 8, 'too many waiters')
+      check(live.events.listenerCount('done') < 8, '等待者过多', 'busy')
       await once(live.events, 'done', { signal: AbortSignal.timeout(waitMs) }).catch(e => {
         if (e.name !== 'AbortError') throw e
       })
@@ -228,7 +207,7 @@ export async function jobRequest(c, request, verify) {
   const more = next.stdoutOffset < record.stdout.length || next.stderrOffset < record.stderr.length
   const { status, exit, signal, truncated, started } = record
   const tail = key => record[key + 'Tail'] ?? (record[key].length > page
-    ? record[key].slice(-4096).replace(/^[\udc00-\udfff]/, '') : undefined)
+    ? record[key].slice(-4096).replace(/^[\udc00-\udfff]/, '') : '')
   const stdoutTail = tail('stdout'), stderrTail = tail('stderr')
-  return { task, job, started, status, exit, signal, stdout, stderr, next, more, truncated, stdoutTail, stderrTail }
+  return { command: record.command, job, started, status, exit, signal, stdout, stderr, next, more, truncated, stdoutTail, stderrTail }
 }

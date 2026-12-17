@@ -1,26 +1,34 @@
 import { createInterface } from 'node:readline'
-import { fields } from './project.mjs'
-import { version } from './panel.mjs'
-import { invoke } from './wire.mjs'
+import { version } from './state.mjs'
+import { invoke } from './setup.mjs'
 
 const descriptions = {
-  prepare: '准备镜像，默认每次新建 isolated，persistent 复用常驻目录。',
-  refresh: '常驻任务按需拉取安全的 Hand 变化，保留冲突。',
-  status: '镜像编辑前先按基线检查两端差异与冲突，仅按授权审阅写回。测试、构建和 Git 用 hand_exec 在源电脑执行，不在镜像机运行。',
-  diff: '显示指定文件或全部文件从基线到镜像的文本补丁。',
-  apply: '按明确授权的相对路径批量写回 Hand，先 diff 确认内容。',
-  run: '在 Hand 项目根运行一个预设命令。禁止自动重试。',
-  exec: '在已开启信任且内容一致的 Hand 项目运行登录 shell。测试、构建和 Git 在源电脑执行，不可用时报告，禁止回退镜像机。返回 job 和首段日志。断线查 jobs/wait，禁止重放。',
-  wait: '按 job 查询，续读传上次 next 的两个偏移量。running 可继续等，more 表示还有日志。',
-  cancel: '终止本镜像任务的指定命令进程组。',
-  jobs: '列出本镜像任务近期 job、启动时间和状态，用于断线找回。'
+  setup: '安装或修复本机助手，打开十分钟面板认领窗口。',
+  mirror: '从已授权源电脑建立本地文本镜像，等待首次拉取。二进制只在源电脑。',
+  info: '获取当前镜像、源电脑 hostId、handRoot 和权限。派发 start_session 前先 hand_sync push。',
+  status: '实时比对基线、镜像和源电脑，不写文件。开工先 hand_sync。',
+  sync: '开工先同步，默认双向。跑测试或派发到源电脑前先以 direction=push 写回，可指定文件或目录 paths。',
+  diff: '查看指定路径从基线到镜像、到源电脑的两段统一差异。',
+  resolve: '处理文本冲突。保留 mirror、hand 或提供合并文本 content，含保留删除。',
+  view: '读取源电脑上的图片。二进制只在源电脑，新增或替换使用 hand_exec。',
+  exec: '在真实项目运行登录 shell。测试、构建、Git 一律用 hand_exec，不可用就报告，禁止回退镜像机。先 hand_sync push。断线用 hand_jobs、hand_wait 找回。',
+  wait: '按 job 查询，续读传上次 next 的偏移。running 可继续等，more 表示还有日志。',
+  cancel: '终止本镜像指定命令的进程组。',
+  jobs: '列出本镜像近期命令及状态，用于断线找回。'
 }
+const fields = {
+  setup: [], mirror: ['peer', 'handRoot', 'name'], info: [], status: [], sync: ['direction', 'paths'],
+  diff: ['path'], resolve: ['path', 'keep', 'content'], view: ['path'],
+  exec: ['command', 'cwd', 'timeoutMs', 'waitMs', 'job'], wait: ['job', 'waitMs', 'stdoutOffset', 'stderrOffset'],
+  cancel: ['job'], jobs: []
+}
+const required = { mirror: ['handRoot'], diff: ['path'], resolve: ['path', 'keep'], view: ['path'],
+  exec: ['command'], wait: ['job'], cancel: ['job'] }
 const schema = {
-  mode: { type: 'string', enum: ['isolated', 'persistent'] },
-  review: { type: 'string', description: '沿用同一路径 diff 的 review，内容变化则停止。' },
-  task: { type: 'string', description: 'Hand 根目录必传 prepare 返回的 task。Brain 任务目录禁止传入。' },
+  direction: { type: 'string', enum: ['pull', 'push', 'both'] },
+  keep: { type: 'string', enum: ['mirror', 'hand', 'content'] },
   paths: { type: 'array', items: { type: 'string' }, minItems: 1, uniqueItems: true },
-  command: { type: 'string', description: 'exec 传 shell 命令，run 仅传预设名。' },
+  command: { type: 'string', description: '源电脑 shell 命令。' },
   cwd: { type: 'string', description: 'Hand 项目根下相对目录，默认真实根。' },
   job: { type: 'string', description: '命令 ID。exec 默认生成，可指定当前毫秒时间戳-UUID 用于去重。' },
   waitMs: { type: 'integer', minimum: 0, maximum: 5000 },
@@ -31,9 +39,8 @@ const schema = {
 const tools = Object.entries(fields).map(([op, keys]) => ({
   name: 'hand_' + op, description: descriptions[op],
   inputSchema: {
-    type: 'object', properties: Object.fromEntries(keys.map(k => [k, schema[k]])),
-    required: op === 'apply' ? ['paths'] : ['run', 'exec'].includes(op) ? ['command'] :
-      ['wait', 'cancel'].includes(op) ? ['job'] : [], additionalProperties: false
+    type: 'object', properties: Object.fromEntries(keys.map(k => [k, schema[k] ?? { type: 'string' }])),
+    required: required[op] ?? [], additionalProperties: false
   }
 }))
 const versions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
@@ -49,6 +56,7 @@ async function respond({ method, params }) {
   if (!tools.some(t => t.name === params?.name)) throw { code: -32602, message: 'Unknown tool' }
   try {
     const data = await invoke(params.name.slice(5), params.arguments ?? {})
+    if (params.name === 'hand_view') return { content: [data] }
     return { content: [{ type: 'text', text: JSON.stringify(data) }] }
   } catch (e) {
     return { isError: true, content: [{ type: 'text', text: e instanceof SyntaxError ? 'invalid JSON' : e.message }] }
