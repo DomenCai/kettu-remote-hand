@@ -1,219 +1,183 @@
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
-import { randomUUID } from 'node:crypto'
-import { batchSize, check, describe, equal, git, index, mirrorFiles, patch, read, revision,
-  validate, verify, write } from './files.mjs'
-import { atRoot, load, mirror, save, taskId, tasks } from './state.mjs'
+import { randomBytes, randomUUID } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
+import { allowed, git } from './files.mjs'
+import { check, inside, size } from './state.mjs'
+import { details, diff, initialize, status, sync, validateSync } from './sync.mjs'
+import { remote } from './wire.mjs'
 
-function cached(c, file) {
-  return verify(file, fs.readFileSync(path.join(c.cache, file.hash), 'utf8'))
+function create(peer, { handRoot, name = path.basename(handRoot) }) {
+  const access = peer.received
+  check(access && (access.level === 'full' || access.projects.some(p => p.root === handRoot)),
+    '未获该项目授权', 'forbidden')
+  const valid = s => typeof s === 'string' && s.trim() && !/[/\\\x00-\x1f]/.test(s) && s !== '.' && s !== '..'
+  check(valid(peer.name) && valid(name), '镜像名称无效')
+  const id = randomBytes(8).toString('hex')
+  const parent = path.join(os.homedir(), 'Mirrors', peer.name)
+  fs.mkdirSync(parent, { recursive: true })
+  let root = path.join(fs.realpathSync(parent), name)
+  if (fs.lstatSync(root, { throwIfNoEntry: false })) root += '-' + id.slice(0, 6)
+  fs.mkdirSync(root)
+  git(root, ['init', '-q'])
+  fs.appendFileSync(path.join(root, '.git/info/exclude'), '\n/CLAUDE.local.md\n')
+  fs.writeFileSync(path.join(root, 'CLAUDE.local.md'), [
+    '这是源电脑 ' + peer.name + ':' + handRoot + ' 的镜像。',
+    '开工先 hand_sync。跑测试或派发到源电脑前先 hand_sync（direction="push"）。',
+    '二进制只在源电脑。用 hand_view 看图，新增或替换二进制用 hand_exec。',
+    '测试、构建、Git 一律用 hand_exec，不可用就报告。禁止在镜像里提交、切分支或回退执行。',
+    '冲突用 hand_diff 查看，用 hand_resolve 处理。', ''
+  ].join('\n'))
+  const m = { id, peer: peer.id, root, handRoot, state: 'creating', autoSync: true,
+    counts: { push: 0, pull: 0, conflict: 0, notWritten: 0, binary: 0, skipped: 0 }, lastSync: null }
+  initialize(m)
+  return m
 }
 
-function cache(c, file, text) {
-  verify(file, text)
-  const target = path.join(c.cache, file.hash)
-  const temp = target + '.' + randomUUID()
-  fs.writeFileSync(temp, text, { flag: 'wx', mode: 0o600 })
-  fs.renameSync(temp, target)
-}
-
-async function fetchFiles(c, peer, task, files) {
-  validate(files)
-  const missing = new Map()
-  for (const file of files) {
-    if (!fs.existsSync(path.join(c.cache, file.hash))) missing.set(file.hash, file)
-    else cached(c, file)
+function logPage(log, before, count, budget = 250000) {
+  if (typeof before === 'number') log = log.filter(e => e.at < before)
+  else if (before != null) {
+    const i = log.findIndex(e => e.id === before)
+    check(i >= 0, '日志游标无效')
+    log = log.slice(i + 1)
   }
-  let batch = [], size = 0, batches = 0, bytes = 0
-  async function flush() {
-    const texts = await peer({ op: 'pull', task, files: batch })
-    for (const [i, file] of batch.entries()) cache(c, file, texts[i])
-    batches++
-    bytes += size
-    batch = []
-    size = 0
+  const entries = []
+  for (const e of log.slice(0, count)) {
+    budget -= size(e) + 1
+    if (budget < 0) break
+    entries.push(e)
   }
-  for (const file of missing.values()) {
-    if (batch.length === 256 || size + file.size > batchSize) await flush()
-    batch.push(file)
-    size += file.size
+  return { entries, more: entries.length < log.length }
+}
+
+export function brain(state) {
+  const queues = new Map()
+  function find(cwd) {
+    check(typeof cwd === 'string' && path.isAbsolute(cwd), '请指定绝对路径')
+    if (!fs.existsSync(cwd)) return
+    const actual = fs.realpathSync(cwd)
+    return state.mirrors.find(m => inside(m.root, actual))
   }
-  if (batch.length) await flush()
-  return { batches, bytes, transferred: missing.size }
-}
-
-function current(dir, file) {
-  const entry = read(dir, file.name)
-  check(entry && equal(describe(entry), file), 'mirror changed, check status')
-  return entry
-}
-
-function vacant(c) {
-  check(fs.readdirSync(c.root).every(name => name === '.git') &&
-    !git(c.root, ['ls-files', '-z']) && !git(c.root, ['ls-tree', 'HEAD']),
-  'existing main is not empty, preserve it and use isolated mode')
-  return revision(c.root)
-}
-
-// 缓存完并复核源快照后才碰镜像。常驻首批中断时只补缺失文件，不覆盖已有内容。
-async function install(c, peer, task, data) {
-  const { dir, mode, rev, files, skipped } = data
-  const persistent = mode === 'persistent'
-  const expected = index(files)
-  atRoot(dir)
-  check(dir === (persistent ? c.root : path.join(c.tasks, task)), 'wrong worktree')
-  const marker = 'Snapshot ' + task
-  const committed = git(dir, ['log', '-1', '--format=%s']).trim() === marker
-  if (!committed) {
-    if (persistent) check(revision(dir) === data.start, 'mirror HEAD changed')
-    const staged = git(dir, ['ls-files', '-z']).split('\0').filter(Boolean)
-    check(staged.every(name => expected.has(name)), 'unexpected mirror index, check initial sync')
-    for (const file of mirrorFiles(dir)) {
-      check(equal(file, expected.get(file.name)), 'initial sync interrupted, check mirror')
+  function call(m, msg, timeout) {
+    return remote(state.peer(m.peer), { ...msg, root: m.handRoot, mirror: m.id }, timeout)
+  }
+  function enqueue(m, args) {
+    validateSync(args)
+    let q = queues.get(m.id)
+    if (!q) {
+      q = { tail: Promise.resolve(), pending: new Map() }
+      queues.set(m.id, q)
     }
-    for (const file of files) {
-      if (!read(dir, file.name)) write(dir, cached(c, file), null)
-      else current(dir, file)
+    const key = JSON.stringify([args.direction, args.paths])
+    if (!args.resolution && q.pending.has(key)) return q.pending.get(key)
+    const task = q.tail.then(() => {
+      if (!args.resolution) q.pending.delete(key)
+      return sync(m, msg => call(m, msg), state.save, args)
+    })
+    // 后台请求的错误写入 lastSync 和日志，不能阻塞下一次同步。
+    q.tail = task.catch(() => {})
+    if (!args.resolution) q.pending.set(key, task)
+    return task
+  }
+  function start(args, trigger) {
+    check(typeof args.handRoot === 'string' && path.isAbsolute(args.handRoot) && !/[\x00-\x1f]/.test(args.handRoot),
+      '源项目必须是绝对路径')
+    let id = args.peer
+    if (id === undefined && trigger === 'agent') {
+      const peers = state.peers.filter(p => p.received)
+      check(peers.length === 1, '请指定源设备 peer')
+      id = peers[0].id
     }
-    if (files.length) git(dir, ['--literal-pathspecs', 'add', '-f', '--pathspec-from-file=-', '--pathspec-file-nul'],
-      files.map(f => f.name).join('\0') + '\0')
-    git(dir, ['commit', '--allow-empty', '-m', marker])
+    const mirror = create(state.peer(id), args)
+    state.mirrors.push(mirror)
+    state.save()
+    const task = enqueue(mirror, { trigger, direction: 'pull' })
+    return { mirror, task }
   }
-  const head = persistent ? revision(dir) : git(dir, ['rev-parse', 'HEAD']).trim()
-  const done = { dir, mode, head, createdAt: Date.now() }
-  mirror(c, task, done)
-  await peer({ op: 'activate', task, displayPath: dir })
-  save(c, task, done)
-  return { project: c.project, task, mode, path: dir, main: c.root, rev, count: files.length, skipped }
-}
 
-function persistentTask(c, pending = false) {
-  const found = tasks(c, pending).filter(t => t.mode === 'persistent')
-  check(found.length <= 1, 'ambiguous persistent task')
-  return found[0]?.task
-}
-
-async function prepare(c, peer, mode) {
-  const persistent = mode === 'persistent'
-  const existing = persistent && persistentTask(c, true)
-  if (existing) {
-    const data = load(c, existing, true)
-    if (data.pending) return install(c, peer, existing, data)
-    mirror(c, existing, data)
-    const { rev } = await peer({ op: 'inspect', action: 'status', task: existing, files: mirrorFiles(data.dir) })
-    if (!data.createdAt) await peer({ op: 'activate', task: existing, displayPath: data.dir })
-    return { project: c.project, task: existing, mode, path: data.dir, main: c.root, rev, reused: true }
-  }
-  atRoot(c.root)
-  const start = persistent && vacant(c)
-  const { task, rev, skipped, files } = await peer({ op: 'begin', mode })
-  taskId(task)
-  const stats = await fetchFiles(c, peer, task, files)
-  await peer({ op: 'confirm', task })
-  const dir = persistent ? c.root : path.join(c.tasks, task)
-  if (persistent) check(vacant(c) === start, 'mirror HEAD changed')
-  else {
-    atRoot(c.tasks)
-    check(!fs.lstatSync(dir, { throwIfNoEntry: false }), 'task exists')
-    // 从空根提交开始，无论常驻工作区或索引里有什么都不带入。
-    const first = git(c.root, ['rev-list', '--max-parents=0', 'HEAD']).trim()
-    check(/^[a-f0-9]{40,64}$/.test(first), 'ambiguous mirror history')
-    git(c.root, ['worktree', 'add', '--detach', '--no-checkout', dir, first])
-  }
-  const data = { dir, rev, mode, files, skipped, start, pending: true }
-  save(c, task, data)
-  return { ...await install(c, peer, task, data), ...stats }
-}
-
-function preview(c, dir, files, changes, previous) {
-  validate(previous)
-  const base = index(previous)
-  let size = 0
-  for (const row of changes) {
-    if (['ignored', 'hand-only'].includes(row.state)) continue
-    const before = base.get(row.name)
-    const after = files.get(row.name)
-    if (!before && row.state === 'deletion unsupported' && after) continue
-    size += (before?.size ?? 0) + (after?.size ?? 0)
-    check(size <= 8 << 20, 'diff too large, select fewer paths')
-    if (before?.text !== undefined) cache(c, before, before.text)
-    row.patch = patch(before && cached(c, before), after && current(dir, after))
-  }
-}
-
-async function execute(c, peer, { op, task, mode = 'isolated', paths, review }) {
-  if (op === 'prepare') return prepare(c, peer, mode)
-  const data = load(c, task)
-  const dir = mirror(c, task, data)
-  const files = mirrorFiles(dir)
-  const brain = index(files)
-  const request = { task, files, paths, action: op }
-  const result = await peer({ ...request, op: 'inspect' })
-  const { rev, changes } = result
-  const response = { task, rev, changes, written: [] }
-  if (op === 'status') return response
-  if (op === 'diff') {
-    preview(c, dir, brain, changes, result.previous)
-    return { ...response, review: result.review }
-  }
-  const commit = { ...request, op: 'commit', review: result.review }
-  if (op === 'apply') {
-    if (review !== undefined) check(review === result.review && changes.length === paths.length &&
-      changes.every(row => row.state === 'ready'), 'stale review or not ready')
-    mirror(c, task, data)
-    let size = 0
-    commit.texts = []
-    const ready = new Set(changes.filter(row => row.state === 'ready').map(row => row.name))
-    for (const name of paths) {
-      const file = brain.get(name)
-      const { text } = current(dir, file)
-      cache(c, file, text)
-      if (!ready.has(name)) continue
-      size += file.size
-      check(size <= batchSize, 'apply over 4 MiB, split paths')
-      commit.texts.push(text)
+  async function jobs(m, msg) {
+    const data = await call(m, msg, 15000)
+    const list = msg.op === 'jobs' ? data.jobs : [data]
+    const others = state.jobs.filter(j => j.mirror !== m.id || (msg.op !== 'jobs' && j.job !== msg.job))
+    for (const { job, command, started, status } of list) {
+      if (status === 'running') others.push({ mirror: m.id, job, command, started, status })
     }
-    return peer(commit)
-  }
-  check(op === 'refresh' && data.mode === 'persistent', 'refresh requires persistent task')
-  if (!result.pull.length) return { ...response, batches: 0, bytes: 0, transferred: 0 }
-  const stats = await fetchFiles(c, peer, task, result.pull)
-  const latest = await peer({ ...request, op: 'inspect' })
-  check(latest.review === result.review, 'source changed during refresh, check status')
-  mirror(c, task, data)
-  const written = []
-  for (const file of result.pull) {
-    const entry = read(dir, file.name)
-    check(equal(entry && describe(entry), brain.get(file.name)), 'mirror changed during refresh, check status')
-  }
-  for (const file of result.pull) {
-    const before = brain.get(file.name)
-    if (!equal(before, file)) {
-      write(dir, cached(c, file), before)
-      written.push(file.name)
+    if (JSON.stringify(others) !== JSON.stringify(state.jobs)) {
+      state.jobs = others
+      state.save()
     }
+    return data
   }
-  await peer(commit)
-  return { ...response, changes: changes.filter(row => !['same', 'hand-only'].includes(row.state)), written, ...stats }
-}
 
-// 防止并发首建两个常驻任务，也让 refresh 与同项目写回有确定次序。
-export function brain(c, peer, request) {
-  // 查询和取消只依赖已绑定的任务，允许命令切换分支后继续取回结果。
-  if (['wait', 'cancel', 'jobs'].includes(request.op)) return peer(request)
-  if (['run', 'exec'].includes(request.op)) {
-    const dir = mirror(c, request.task, load(c, request.task))
-    return peer({ ...request, files: mirrorFiles(dir) })
+  async function panel(msg) {
+    const { op, direction, trigger } = msg
+    if (op === 'mirrorCreate') return { mirror: structuredClone(start(msg, 'panel').mirror) }
+    if (op === 'syncPath') {
+      check(['session', 'turn'].includes(trigger))
+      const m = find(msg.path)
+      if (!m?.autoSync) return { queued: false }
+      enqueue(m, { direction, trigger })
+      return { queued: true }
+    }
+    const m = state.mirrors.find(item => item.id === msg.mirror)
+    check(m, '找不到镜像', 'unknown_mirror')
+    if (op === 'autoSync') {
+      check(typeof msg.enabled === 'boolean')
+      m.autoSync = msg.enabled
+      state.save()
+      return {}
+    }
+    if (op === 'sync') {
+      enqueue(m, { direction, trigger: 'panel' })
+      return { queued: true }
+    }
+    if (op === 'mirror' || op === 'syncLog') {
+      const { changes, log } = details(m)
+      if (op === 'syncLog') return logPage(log, msg.before, 50)
+      const recent = logPage(log, null, 20, 128000).entries
+      let budget = 256 * 1024 - size(recent) - size(m) - 128
+      const end = changes.findIndex(c => (budget -= size(c) + 1) < 0)
+      return { mirror: m, changes: end < 0 ? changes : changes.slice(0, end), log: recent }
+    }
+    if (op === 'fileDiff') return diff(m, req => call(m, req, 10000), msg.path)
+    if (op === 'jobs') return jobs(m, { op })
+    if (op === 'job' || op === 'cancel') {
+      const result = await jobs(m, { op: op === 'job' ? 'wait' : op, job: msg.job })
+      if (op === 'cancel') return { job: result.job, status: result.status }
+      const { more, next, ...record } = result
+      return record
+    }
+    check(false, '未知操作')
   }
-  const next = (c.queue ?? Promise.resolve()).then(() => execute(c, peer, request))
-  c.queue = next.catch(() => {})
-  return next
-}
 
-export function taskAt(c, cwd) {
-  if (cwd === c.root) return persistentTask(c)
-  if (path.dirname(cwd) === c.tasks) {
-    const id = path.basename(cwd)
-    if (tasks(c).some(t => t.task === id && t.path === cwd)) return id
+  async function tool(op, args, cwd) {
+    if (op === 'mirror') {
+      const { mirror, task } = start(args, 'agent')
+      await Promise.race([task, delay(110000, null, { ref: false })])
+      return { mirror, next: '用 Kettu register_project 注册该路径：' + mirror.root }
+    }
+    const m = find(cwd)
+    check(m, '请在镜像目录内调用', 'unknown_mirror')
+    const request = msg => call(m, msg)
+    if (op === 'info') {
+      const { name, hostId, received } = state.peer(m.peer)
+      return { mirror: m, name, hostId, handRoot: m.handRoot, received }
+    }
+    if (op === 'status') return status(m, request)
+    if (op === 'sync') return enqueue(m, { direction: args.direction ?? 'both', paths: args.paths, trigger: 'agent' })
+    if (op === 'diff') return diff(m, request, args.path)
+    if (op === 'resolve') {
+      check(allowed(args.path))
+      return enqueue(m, { direction: 'both', trigger: 'agent', paths: [args.path], resolution: args })
+    }
+    if (op === 'view') {
+      check(allowed(args.path))
+      return request({ op, path: args.path })
+    }
+    check(['jobs', 'exec', 'cancel', 'wait'].includes(op))
+    if (op === 'exec' && args.job === undefined) args.job = Date.now() + '-' + randomUUID()
+    return jobs(m, { ...args, op })
   }
+  return { panel, tool }
 }
