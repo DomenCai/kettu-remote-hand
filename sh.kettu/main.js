@@ -1,6 +1,6 @@
 // Remote Hand 面板脚本：认领本机助手、维护到源电脑的隧道、转交配对消息、
 // 按会话事件触发同步，并只读展示配对、镜像、同步日志和命令。接口见 README「面板接口」。
-const version = '0.5.3'
+const version = '0.5.4'
 const channel = 'remote-hand'
 const recheck = 60000
 const pairTtl = 600000
@@ -164,8 +164,11 @@ function onSession(direction, trigger) {
   return event => {
     const path = event?.session?.project
     if (typeof path !== 'string' || !path.startsWith('/')) return
+    // 带上会话 id，助手把这次及之后 agent 发起的推送归到这个会话，面板「会话改动」按它汇总。
+    const session = event?.sessionId ?? event?.session?.id
+    const args = typeof session === 'string' ? { path, direction, trigger, session } : { path, direction, trigger }
     ensureTunnels()
-      .then(() => api('syncPath', { path, direction, trigger }, 5000))
+      .then(() => api('syncPath', args, 5000))
       .catch(() => {})
   }
 }
@@ -183,7 +186,7 @@ function mirrorNote(m, peer) {
   return [
     '本项目是 Remote Hand 镜像，源项目在 ' + nameOf(peer) + ' 的 ' + m.handRoot + '。镜像只放文本文件，自动和源电脑同步：会话开始和发消息时拉取，每轮结束写回。',
     '- 测试、构建、Git 一律用 hand_exec 在源电脑执行。需要源电脑看到本轮改动时，先 hand_sync（direction="push"）。不能执行就报告，不要在本机执行。',
-    '- 不要在镜像里 git commit、切分支或回退；镜像里的 .git 只给同步用。',
+    '- 镜像不是 Git 仓库，不要在本机跑 git；看改动、提交都用 hand_exec 在源电脑做。',
     '- 二进制只在源电脑：看图用 hand_view，新增或替换二进制用 hand_exec。',
     '- 冲突用 hand_diff 查看，用 hand_resolve 处理。',
     '完整规则见项目根目录的 CLAUDE.local.md。'
@@ -354,7 +357,7 @@ function access(grant) {
 }
 
 function fence(text) {
-  const body = String(text ?? '')
+  const body = String(text ?? '').replace(/\n$/, '')
   const ticks = '`'.repeat(Math.max(3, ...[...body.matchAll(/`+/g)].map(m => m[0].length + 1)))
   return ticks + 'diff\n' + body + '\n' + ticks
 }
@@ -396,6 +399,31 @@ function projectLines(text) {
 
 // ---------- 视图数据 ----------
 
+// 插件已更新、本机助手还是旧版：请助手自己换成新版本（0.5.4 起支持），一分钟内不重复请求。
+let upgrading = { at: 0, result: null }
+async function upgradeHelper(o) {
+  if (o.version === version) return null
+  if (Date.now() - upgrading.at > 60000) {
+    upgrading = { at: Date.now(), result: null }
+    upgrading.result = await api('upgrade', { version }).then(() => 'started', error => message(error))
+    if (upgrading.result === '未知操作') upgrading.result = '本机助手 ' + o.version + ' 还不支持自动更新'
+  }
+  return upgrading.result
+}
+
+function selfRow(o, upgrade) {
+  const row = { id: 'self', title: '本机 · ' + o.device.name, icon: 'settings', subtitle: 'Remote Hand ' + o.version + ' · 设备 ' + short(o.device.id) }
+  if (o.version === version) return { ...row, badges: [badge('助手正常', 'success')] }
+  if (upgrade === 'started') {
+    return { ...row, badges: [badge('正在更新', 'info')], subtitle: '本机助手正在从 ' + o.version + ' 更新到 ' + version + '，几秒后点「刷新」。' }
+  }
+  return {
+    ...row, badges: [badge('版本不一致', 'warning')],
+    subtitle: '本机助手还是 ' + o.version + '，插件是 ' + version + '。自动更新没有成功：' + (upgrade ?? '未知原因') + '。点「更新本机助手」按说明更新一次。',
+    actions: [link('install', '更新本机助手', {}, { icon: 'tool' })]
+  }
+}
+
 async function home() {
   let o
   try {
@@ -407,11 +435,7 @@ async function home() {
     }
   }
   const states = (await ensureTunnels().catch(() => ({}))) ?? {}
-  const rows = [{
-    id: 'self', title: '本机 · ' + o.device.name, icon: 'settings',
-    subtitle: 'Remote Hand ' + o.version + ' · 设备 ' + short(o.device.id),
-    badges: [badge(o.version === version ? '助手正常' : '版本不一致', o.version === version ? 'success' : 'warning')]
-  }]
+  const rows = [selfRow(o, await upgradeHelper(o))]
   const used = (await kettu.call('storage.get', 'used')) ?? []
   const step = nextStep(o, await pairing(), used)
   if (step) rows.push({ id: 'next', title: step.title, subtitle: step.text, icon: 'flag', badges: [badge(step.badge ?? '下一步', 'info')] })
@@ -460,7 +484,7 @@ async function home() {
     rows.push({
       id: 'mirror.' + m.id, title: base(m.handRoot) + ' ← ' + nameOf(peer), icon: 'folder',
       subtitle: m.root, mono: true, badges, end: m.lastSync ? ago(m.lastSync.at) : '未同步',
-      actions: [link('mirror', '查看', { mirror: m.id })]
+      actions: [link('mirror', '查看', { mirror: m.id }), link('sessions', '会话改动', { mirror: m.id })]
     })
   }
   for (const j of o.jobs) {
@@ -482,10 +506,10 @@ async function home() {
 
 function installView() {
   return {
-    title: '安装本机助手', icon: 'tool',
+    title: '安装或更新本机助手', icon: 'tool',
     body: [
       '每台电脑装一次。本机助手是常驻的后台程序，负责配对、同步和执行命令；面板脚本不能启动程序，所以要借 agent 或终端装一次。',
-      '插件升级后，agent 第一次用到远程助手的工具时会自动修复，不用重装。',
+      '插件升级后一般不用再装：打开本面板时，本机助手会自己换成新版本（0.5.4 起）；agent 第一次用到远程助手的工具时也会自动修复。只有面板提示自动更新失败时，才需要按下面再装一次。',
       '### 方式一：让 agent 安装',
       '复制下面这段话，在 Kettu 里开一个会话（无项目也可以），发给任意 agent。它调用工具时请批准。',
       '```text\n' + installPrompt + '\n```',
@@ -686,6 +710,7 @@ async function mirrorView({ mirror: id }) {
     actions: [
       button('sync', '立即同步', { icon: 'reload', primary: true }),
       button('autoSync', m.autoSync ? '暂停自动同步' : '恢复自动同步'),
+      link('sessions', '会话改动', { mirror: m.id }, { icon: 'comment' }),
       link('changes', '文件变化', { mirror: m.id }, { icon: 'list' }),
       link('log', '同步日志', { mirror: m.id }, { icon: 'clock' }),
       link('jobs', '命令记录', { mirror: m.id }, { icon: 'play' })
@@ -741,17 +766,71 @@ async function logView({ mirror: id, before }) {
   }
 }
 
-async function entryView({ mirror: id, entry }) {
+async function sessionTitles() {
+  const { sessions } = await kettu.call('sessions.list', { limit: 200, includeArchived: true }).catch(() => ({ sessions: [] }))
+  return new Map(sessions.map(x => [x.id, x.title]))
+}
+
+// 推送补丁拼成 Markdown：每个文件一个 diff 代码块；超过 Kettu 正文上限就截断并说明。
+function patchBody(entries, limit = 18000) {
+  const parts = []
+  let used = 0
+  for (const e of entries) {
+    const head = '### ' + ago(e.at) + ' · ' + (triggers[e.trigger] ?? e.trigger) + ' · 推送 ' + e.pushed.length + ' 个文件'
+    parts.push(head)
+    used += head.length
+    for (const p of e.pushed) {
+      const block = e.patches[p] ? fence(e.patches[p]) : '`' + p + '`：没有记录差异（0.5.4 以前的推送不记录）'
+      if (used + block.length > limit) {
+        parts.push('_更多差异超过页面上限，没有显示。_')
+        return parts.join('\n\n')
+      }
+      parts.push(block)
+      used += block.length
+    }
+  }
+  return parts.join('\n\n')
+}
+
+async function entryView({ mirror: id, entry, session }) {
+  if (session) {
+    // 这次对话里 brain 推送到源电脑的全部改动，最近的推送在前。
+    const { entries, more } = await api('pushPatches', { mirror: id, session })
+    const files = [...new Set(entries.flatMap(e => e.pushed))]
+    const title = (await sessionTitles()).get(session)
+    return {
+      title: title || '会话 ' + short(session), subtitle: '这次对话推送到源电脑的改动', icon: 'comment',
+      fields: [field('推送次数', entries.length + (more ? '+' : '')), field('文件', files.length ? files.slice(0, 30).join('\n') : '无')],
+      body: (entries.length ? patchBody(entries) : '这个会话还没有推送过改动。') + (more ? '\n\n_更早的推送没有显示。_' : '')
+    }
+  }
   const e = memo.get('entry.' + id + '.' + entry)
   need(e, '记录已过期，请返回同步日志重新打开。')
   const section = (title, list) => list.length ? '**' + title + '**\n\n' + list.map(p => '- `' + p + '`').join('\n') : ''
+  const pushed = e.pushed.length ? (await api('pushPatches', { mirror: id, entry: e.id }).catch(() => ({ entries: [] }))).entries : []
+  const body = [section('推送到源电脑', e.pushed), section('拉到镜像', e.pulled), section('冲突', e.conflicts), section('不写回', e.notWritten)]
+    .filter(Boolean).join('\n\n') || '这次同步没有文件变化。'
   return {
     title: (triggers[e.trigger] ?? e.trigger) + ' · ' + (directions[e.direction] ?? e.direction),
     subtitle: ago(e.at), icon: 'clock',
     badges: [badge(e.ok ? '成功' : '失败', e.ok ? 'success' : 'danger'), e.truncated && badge('清单已截断', 'warning')].filter(Boolean),
     fields: e.error ? [field('错误', e.error)] : undefined,
-    body: [section('推送到源电脑', e.pushed), section('拉到镜像', e.pulled), section('冲突', e.conflicts), section('不写回', e.notWritten)]
-      .filter(Boolean).join('\n\n') || '这次同步没有文件变化。'
+    body: pushed.length ? body + '\n\n' + patchBody(pushed, 18000 - body.length) : body
+  }
+}
+
+async function sessionsView({ mirror: id }) {
+  const { sessions } = await api('sessionChanges', { mirror: id })
+  const titles = await sessionTitles()
+  return {
+    rows: sessions.map(x => ({
+      id: 's.' + x.session.slice(0, 120), icon: 'comment', end: ago(x.last),
+      title: titles.get(x.session) || '会话 ' + short(x.session),
+      subtitle: x.pushes + ' 次推送 · ' + x.files.length + ' 个文件：' + x.files.slice(0, 5).join('、') + (x.files.length > 5 ? '…' : ''),
+      actions: [link('entry', '查看改动', { mirror: id, session: x.session })]
+    })),
+    empty: { title: '还没有会话推送过改动', description: '在镜像项目里开会话，agent 改的文件写回源电脑后，会按会话列在这里。' },
+    actions: [button('refresh', '刷新', { icon: 'reload' })]
   }
 }
 
@@ -790,7 +869,7 @@ async function jobView({ mirror: id, job }) {
 
 const views = {
   home, overview: home, install: installView, pair: pairForm, peer: peerView, grant: grantForm, grants: grantsView, take: takeForm,
-  mirror: mirrorView, changes: changesView, diff: diffView, log: logView, entry: entryView, jobs: jobsView, job: jobView
+  mirror: mirrorView, sessions: sessionsView, changes: changesView, diff: diffView, log: logView, entry: entryView, jobs: jobsView, job: jobView
 }
 
 kettu.on('view.data', async ({ view, params = {} }) => {
@@ -801,7 +880,7 @@ kettu.on('view.data', async ({ view, params = {} }) => {
   } catch (error) {
     // 表单和详情没有统一的出错形态，用一个只含说明的详情兜住；列表返回空态。
     const text = message(error)
-    const listKinds = ['home', 'overview', 'grants', 'changes', 'log', 'jobs']
+    const listKinds = ['home', 'overview', 'grants', 'sessions', 'changes', 'log', 'jobs']
     if (listKinds.includes(view)) return { rows: [], empty: { title: '无法读取', description: text }, actions: [button('refresh', '刷新', { icon: 'reload' })] }
     if (['pair', 'grant', 'take'].includes(view)) {
       return {

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import path from 'node:path'
 import fs from 'node:fs'
 import { randomUUID } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
 import { fixture, pair, git, write, read, exists, until, service, temporary } from './assistants.mjs'
 import { read as inspect, textEntry, write as replace } from '../src/files.mjs'
 
@@ -32,7 +33,7 @@ test('推拉、同改推进、改名、双向删除、未跟踪删除、可执�
     git(dir, 'add', 'rename', 'drop')
   })
   assert.match(read(root, 'CLAUDE.local.md'), /hand_sync/)
-  assert.equal(git(root, 'status', '--porcelain'), '')
+  assert.equal(fs.existsSync(path.join(root, '.git')), false, '镜像不是 Git 仓库')
   const second = brain.tool(root, 'mirror', { peer, handRoot: repo }).mirror
   assert.match(second.root, /project-[a-f0-9]{6}$/)
   fs.mkdirSync(path.join(root, 'sub'))
@@ -166,9 +167,19 @@ test('会话路径、子目录、关闭自动同步、日志、重启保留状�
   assert.equal(read(root, 'a'), 'session')
   fs.mkdirSync(path.join(root, 'child'))
   write(root, 'a', 'turn')
-  assert.deepEqual(await event(path.join(root, 'child')), { queued: true })
+  assert.deepEqual(await brain.api('syncPath', { path: path.join(root, 'child'), trigger: 'turn', direction: 'both', session: 's1' }), { queued: true })
   await until(async () => (await panel('mirror')).log[0].trigger === 'turn')
   assert.equal(read(repo, 'a'), 'turn')
+  // 会话改动：轮次结束的推送和 agent 自己发起的推送都归到镜像当前的会话，补丁是推送前 → 推送后。
+  write(root, 'b', 'agent\n')
+  assert.deepEqual(sync('push').pushed, ['b'])
+  const { sessions } = await panel('sessionChanges')
+  assert.deepEqual(sessions.map(x => [x.session, x.pushes, x.files.sort()]), [['s1', 2, ['a', 'b']]])
+  const { entries } = await panel('pushPatches', { session: 's1' })
+  assert.deepEqual(entries.map(e => e.pushed), [['b'], ['a']])
+  assert.match(entries[0].patches.b, /^--- 推送前\/b\n\+\+\+ 推送后\/b\n@@ .*\n\+agent/)
+  assert.match(entries[1].patches.a, /-session\n\\ No newline at end of file\n\+turn/)
+  assert.deepEqual((await panel('pushPatches', { entry: entries[1].id })).entries.map(e => e.id), [entries[1].id])
   const log = (await panel('syncLog')).entries
   assert.deepEqual((await panel('syncLog', { before: log[0].id })).entries, log.slice(1))
   for (const s of [hand, brain]) {
@@ -241,6 +252,52 @@ test('逐文件 CAS 拒绝覆盖并发编辑或写入被替换的父目录', t =
   assert.equal(read(dir, 'moved/file'), 'other')
 })
 
+test('0.5.3 以前的镜像：首次同步删掉本工具建的快照 .git，别人的 .git 不动', async t => {
+  const { root, repo, brain, sync } = await project(t)
+  const commit = (author) => {
+    git(root, 'init', '-q')
+    execFileSync('git', ['-c', 'user.name=' + author, '-c', 'user.email=x@localhost', 'commit', '-q', '--allow-empty', '-m', '同步镜像快照'], { cwd: root })
+  }
+  const forget = async () => {
+    await brain.stop()
+    const file = path.join(brain.home, 'state.json')
+    const state = JSON.parse(fs.readFileSync(file, 'utf8'))
+    delete state.mirrors[0].rootId
+    fs.writeFileSync(file, JSON.stringify(state))
+    await brain.start()
+  }
+  commit('Remote Hand')
+  await forget()
+  write(repo, 'a', 'migrated')
+  sync('pull')
+  assert.equal(fs.existsSync(path.join(root, '.git')), false)
+  assert.equal(read(root, 'a'), 'migrated')
+  commit('someone')
+  await forget()
+  sync('pull')
+  assert.equal(fs.existsSync(path.join(root, '.git')), true, '不是本工具建的 .git 不删')
+})
+
+test('按版本号在插件目录旁边找到新版本，找不到时报原因', async t => {
+  const { findVersion } = await import('../src/setup.mjs')
+  const parent = temporary(t)
+  for (const [dir, json] of [['v-old', { name: 'kettu-remote-hand', version: '0.5.3' }], ['v-new', { name: 'kettu-remote-hand', version: '0.5.4' }],
+    ['v-other', { name: 'other', version: '0.5.4' }], ['v-broken', null]]) {
+    fs.mkdirSync(path.join(parent, dir, 'src'), { recursive: true })
+    fs.writeFileSync(path.join(parent, dir, 'src/cli.mjs'), '')
+    fs.writeFileSync(path.join(parent, dir, 'plugin.json'), json ? JSON.stringify(json) : '{')
+  }
+  assert.equal(findVersion('0.5.4', parent), path.join(parent, 'v-new/src/cli.mjs'))
+  assert.equal(findVersion('9.9.9', parent), null)
+  const s = await service(path.join(temporary(t), 'one'))
+  t.after(() => s.stop())
+  await s.start()
+  s.setup()
+  await s.claim()
+  await s.api('upgrade', { version: '9.9.9' }, 'not_found')
+  assert.deepEqual(await s.api('upgrade', { version: '0.5.4' }), { started: false })
+})
+
 test('禁用 launchd 时 setup 独立拉起后台助手并可重复调用', async t => {
   const s = await service(path.join(temporary(t), 'setup'))
   const first = s.setup()
@@ -274,7 +331,9 @@ test('面板展示剩余差异，日志截断，镜像移走不推送删除', as
   await until(async () => (await panel('mirror')).log[0].trigger === 'panel')
   assert.deepEqual((await panel('mirror')).changes, [])
   rename(root, 'a', 'gone')
-  rename(root, '.git', '.git-moved')
-  assert.throws(() => sync(), /镜像仓库/)
+  // 镜像目录被移走、原处建了个空目录：不能当成删除了所有文件推回源电脑。
+  fs.renameSync(root, root + '-moved')
+  fs.mkdirSync(root)
+  assert.throws(() => sync(), /镜像目录已移走/)
   assert.ok(exists(repo, 'a'))
 })

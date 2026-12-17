@@ -23,9 +23,9 @@ function validateJob({ op, job, command, cwd, timeoutMs, waitMs, stdoutOffset, s
     check(cwd === undefined || (typeof cwd === 'string' && cwd.length <= 500 &&
       !/[\\\x00-\x1f]/.test(cwd) && cwd.split('/').every(p => p && p !== '..' && p !== '.')), '命令目录无效或经过链接')
   }
-  for (const [value, min, max] of [[timeoutMs, 1, 1800000], [waitMs, 0, 5000],
-    [stdoutOffset, 0, maxLog], [stderrOffset, 0, maxLog]]) {
-    check(value === undefined || (Number.isInteger(value) && value >= min && value <= max), '时长或日志偏移无效')
+  for (const [name, value, min, max] of [['timeoutMs', timeoutMs, 1, 1800000], ['waitMs', waitMs, 0, 5000],
+    ['stdoutOffset', stdoutOffset, 0, maxLog], ['stderrOffset', stderrOffset, 0, maxLog]]) {
+    check(value === undefined || (Number.isInteger(value) && value >= min && value <= max), name + ' 需为 ' + min + '–' + max + ' 之间的整数')
   }
 }
 

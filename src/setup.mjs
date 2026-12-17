@@ -90,6 +90,31 @@ export async function repair() {
   await setup(false, false)
 }
 
+// Kettu 把同一插件的各个版本装在同一插件 ID 目录下的不同 v-* 目录里，在本版本旁边按版本号找新版本。
+export function findVersion(version, parent = path.dirname(path.dirname(path.dirname(cli)))) {
+  for (const name of fs.readdirSync(parent)) {
+    try {
+      const p = JSON.parse(fs.readFileSync(path.join(parent, name, 'plugin.json'), 'utf8'))
+      const target = path.join(parent, name, 'src', 'cli.mjs')
+      if (p.name === 'kettu-remote-hand' && p.version === version && fs.existsSync(target)) return target
+    } catch {}
+  }
+  return null
+}
+
+// 面板发现插件已更新、助手还是旧版时调用：用独立进程运行新版本的 repair，它重新注册 LaunchAgent，本进程随即被替换。
+export function upgrade(version) {
+  const target = findVersion(version)
+  check(target, '在 Kettu 插件目录里找不到 Remote Hand ' + version + '，请确认插件已更新', 'not_found')
+  const fd = fs.openSync(log, 'a')
+  try {
+    spawn(process.execPath, [target, 'repair'], { cwd: home, detached: true, stdio: ['ignore', fd, fd] }).unref()
+  } finally {
+    fs.closeSync(fd)
+  }
+  return { started: true }
+}
+
 export const fields = {
   setup: [], mirror: ['peer', 'handRoot', 'name'], info: [], status: [], sync: ['direction', 'paths'],
   diff: ['path'], resolve: ['path', 'keep', 'content'], view: ['path'],

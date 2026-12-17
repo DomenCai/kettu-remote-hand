@@ -8,7 +8,7 @@ import { shutdown, startCleanup } from './jobs.mjs'
 import { brain } from './brain.mjs'
 import { hand } from './hand.mjs'
 import { panel } from './panel.mjs'
-import { invoke, setup } from './setup.mjs'
+import { invoke, repair, setup } from './setup.mjs'
 
 async function acquire() {
   const lock = path.join(home, 'serving')
@@ -88,12 +88,13 @@ const [op, ...args] = process.argv.slice(2)
 try {
   if (op === 'serve' && !args.length) await serve()
   else {
-    check(args.length <= 1 && op, '请使用 serve、setup、status 或 hand_* 工具')
+    check(args.length <= 1 && op, '请使用 serve、setup、repair、status 或 hand_* 工具')
     let result
     if (op === 'setup') {
       check(!args.length || args[0] === '--reset-panel')
       result = await setup(args.length === 1)
-    } else if (op === 'status') result = await control('status')
+    } else if (op === 'repair') result = (await repair()) ?? { repaired: true }
+    else if (op === 'status') result = await control('status')
     else {
       check(op.startsWith('hand_'), '请使用 hand_* 工具名')
       result = await invoke(op.slice(5), JSON.parse(args[0] ?? '{}'))

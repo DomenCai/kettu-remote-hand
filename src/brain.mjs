@@ -3,9 +3,9 @@ import os from 'node:os'
 import path from 'node:path'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { setImmediate as yieldTurn, setTimeout as delay } from 'node:timers/promises'
-import { allowed, git } from './files.mjs'
+import { allowed } from './files.mjs'
 import { check, inside, size } from './state.mjs'
-import { details, diff, initialize, status, sync, validateSync } from './sync.mjs'
+import { details, diff, dirId, initialize, patches, status, sync, validateSync } from './sync.mjs'
 import { remote } from './wire.mjs'
 
 function create(peer, { handRoot, name = path.basename(handRoot) }) {
@@ -20,16 +20,15 @@ function create(peer, { handRoot, name = path.basename(handRoot) }) {
   let root = path.join(fs.realpathSync(parent), name)
   if (fs.lstatSync(root, { throwIfNoEntry: false })) root += '-' + id.slice(0, 6)
   fs.mkdirSync(root)
-  git(root, ['init', '-q'])
-  fs.appendFileSync(path.join(root, '.git/info/exclude'), '\n/CLAUDE.local.md\n')
+  // 镜像不是 Git 仓库：在这里跑 git 会直接报错，agent 只能用 hand_exec 回源电脑执行。CLAUDE.local.md 不参与同步。
   fs.writeFileSync(path.join(root, 'CLAUDE.local.md'), [
-    '这是源电脑 ' + peer.name + ':' + handRoot + ' 的镜像。',
+    '这是源电脑 ' + peer.name + ':' + handRoot + ' 的镜像，不是 Git 仓库。',
     '开工先 hand_sync。跑测试或派发到源电脑前先 hand_sync（direction="push"）。',
     '二进制只在源电脑。用 hand_view 看图，新增或替换二进制用 hand_exec。',
-    '测试、构建、Git 一律用 hand_exec，不可用就报告。禁止在镜像里提交、切分支或回退执行。',
+    '测试、构建、Git 一律用 hand_exec，不可用就报告，不要在镜像里执行。',
     '冲突用 hand_diff 查看，用 hand_resolve 处理。', ''
   ].join('\n'))
-  const m = { id, peer: peer.id, root, handRoot, state: 'creating', autoSync: true,
+  const m = { id, peer: peer.id, root, rootId: dirId(root), handRoot, state: 'creating', autoSync: true,
     counts: { push: 0, pull: 0, conflict: 0, notWritten: 0, binary: 0, skipped: 0 }, lastSync: null }
   initialize(m)
   return m
@@ -119,9 +118,15 @@ export function brain(state) {
     if (op === 'mirrorCreate') return { mirror: structuredClone(start(msg, 'panel').mirror) }
     if (op === 'syncPath') {
       check(['session', 'turn'].includes(trigger))
+      check(msg.session === undefined || (typeof msg.session === 'string' && msg.session.length <= 128), '会话 ID 无效')
       const m = find(msg.path)
+      // 记下镜像当前在跑的 Kettu 会话：agent 自己发起的推送也归到这个会话。
+      if (m && msg.session && m.session !== msg.session) {
+        m.session = msg.session
+        state.save()
+      }
       if (!m?.autoSync) return { queued: false }
-      enqueue(m, { direction, trigger })
+      enqueue(m, { direction, trigger, session: msg.session })
       return { queued: true }
     }
     const m = state.mirrors.find(item => item.id === msg.mirror)
@@ -145,6 +150,35 @@ export function brain(state) {
       return { mirror: m, changes: end < 0 ? changes : changes.slice(0, end), log: recent }
     }
     if (op === 'fileDiff') return diff(m, req => call(m, req, 10000), msg.path)
+    if (op === 'sessionChanges') {
+      // 按 Kettu 会话汇总从镜像推送到源电脑的改动，最近的会话在前。
+      const sessions = new Map()
+      for (const e of details(m).log) {
+        if (!e.session || !e.pushed?.length) continue
+        const s = sessions.get(e.session) ?? { session: e.session, first: e.at, last: e.at, pushes: 0, files: new Set() }
+        s.first = Math.min(s.first, e.at)
+        s.last = Math.max(s.last, e.at)
+        s.pushes++
+        for (const p of e.pushed) s.files.add(p)
+        sessions.set(e.session, s)
+      }
+      return { sessions: [...sessions.values()].slice(0, 100).map(s => ({ ...s, files: [...s.files].slice(0, 200) })) }
+    }
+    if (op === 'pushPatches') {
+      // 一个会话（session）或一次同步（entry）推送的补丁，最近的在前，总量限 200 KB。
+      check(typeof msg.session === 'string' || typeof msg.entry === 'string', '请指定会话或同步记录')
+      const list = details(m).log.filter(e => e.pushed?.length && (msg.session ? e.session === msg.session : e.id === msg.entry))
+      let budget = 200000
+      const entries = []
+      for (const e of list) {
+        const files = patches(m, e.id)
+        const used = size(files)
+        if (entries.length && used > budget) break
+        budget -= used
+        entries.push({ id: e.id, at: e.at, trigger: e.trigger, pushed: e.pushed, patches: files })
+      }
+      return { entries, more: entries.length < list.length }
+    }
     if (op === 'jobs') return jobs(m, { op })
     if (op === 'job' || op === 'cancel') {
       const result = await jobs(m, { op: op === 'job' ? 'wait' : op, job: msg.job })

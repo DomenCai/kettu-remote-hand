@@ -15,7 +15,7 @@ description: 在另一台已配对电脑上用本地镜像改源电脑的项目�
    - 开工先 `hand_sync({direction:'pull'})`。
    - 跑测试或把工作派给源电脑前，先 `hand_sync({direction:'push'})`。
    - 只同步文本文件。二进制只在源电脑：看图用 `hand_view({path})`，新增或替换二进制用 `hand_exec` 在源电脑完成。
-   - 镜像里的 `.git` 和 `CLAUDE.local.md` 是镜像专用的，不同步。不要在镜像里 git commit 或切分支。
+   - 镜像不是 Git 仓库，Git 一律用 `hand_exec`。`CLAUDE.local.md` 是镜像专用的，不同步。
 5. **检查和冲突。**
    - `hand_status({})` 列出 push、pull、conflict、notWritten 和原因。
    - `hand_diff({path})` 看三方差异。

@@ -1,9 +1,10 @@
 import http from 'node:http'
 import { timingSafeEqual } from 'node:crypto'
-import { check, failure, hash, object, overview, validPort } from './state.mjs'
+import { check, failure, hash, object, overview, validPort, version } from './state.mjs'
 import { answer, body, remote } from './wire.mjs'
 import { pairing } from './pairing.mjs'
 import { gitRoot } from './files.mjs'
+import { upgrade } from './setup.mjs'
 
 const tokenPattern = /^[a-f0-9]{64}$/
 
@@ -31,6 +32,10 @@ export function panel(state, mirrors) {
       peer.tunnelPort = msg.localPort
       state.save()
       return {}
+    }
+    if (op === 'upgrade') {
+      check(typeof msg.version === 'string' && /^\d+\.\d+\.\d+$/.test(msg.version), '版本号无效')
+      return msg.version === version ? { started: false } : upgrade(msg.version)
     }
     if (op === 'knownProjects') {
       // 面板上报本机在 Kettu 里用过的项目目录；只留 Git 工作树根，去掉本机的镜像目录。
@@ -62,7 +67,7 @@ export function panel(state, mirrors) {
         return { ...peer.check, level: null }
       }
     }
-    check(['mirrorCreate', 'mirror', 'syncLog', 'fileDiff', 'sync', 'syncPath', 'autoSync', 'jobs', 'job', 'cancel'].includes(op), '未知操作')
+    check(['mirrorCreate', 'mirror', 'syncLog', 'fileDiff', 'sessionChanges', 'pushPatches', 'sync', 'syncPath', 'autoSync', 'jobs', 'job', 'cancel'].includes(op), '未知操作')
     return mirrors.panel(msg)
   }
 

@@ -11,7 +11,7 @@ function assistant(device) {
       a.ops.push(op === 'claim' ? { op } : body)
       const peer = id => a.peers.find(p => p.id === id)
       switch (op) {
-        case 'overview': return { value: { version: '0.5.3', device: a.device, peers: a.peers, mirrors: a.mirrors, jobs: a.jobs } }
+        case 'overview': return { value: { version: a.version ?? '0.5.4', device: a.device, peers: a.peers, mirrors: a.mirrors, jobs: a.jobs } }
         case 'pairStart':
           if (a.peers.some(p => p.hostId === body.hostId)) return { error: 'already paired', code: 'invalid' }
           a.pending = body
@@ -31,6 +31,11 @@ function assistant(device) {
           return { value: { peer: p } }
         }
         case 'tunnel': peer(body.peer).tunnelPort = body.localPort; return { value: {} }
+        case 'sessionChanges': return { value: { sessions: [{ session: 's1', first: 1, last: 2, pushes: 2, files: ['lib/a.dart', 'README.md'] }] } }
+        case 'pushPatches': return { value: { more: false, entries: [
+          { id: 'e9', at: 2, trigger: 'turn', pushed: ['lib/a.dart'], patches: { 'lib/a.dart': '--- 推送前/lib/a.dart\n+++ 推送后/lib/a.dart\n@@ -1 +1 @@\n-a\n+b\n' } },
+          { id: 'e8', at: 1, trigger: 'agent', pushed: ['README.md'], patches: {} }].filter(e => body.session || e.id === body.entry) } }
+        case 'upgrade': return a.upgradeFails ? { error: '未知操作', code: 'invalid' } : { value: { started: true } }
         case 'knownProjects': a.known = body.roots; return { value: { known: body.roots } }
         case 'peerProjects': return { value: { projects: [], ...peer(body.peer).received, known: a.peerKnown ?? [] } }
         case 'check': {
@@ -52,7 +57,7 @@ function assistant(device) {
           return { value: { mirror: m, changes: [{ path: 'src/a.js', state: 'conflict' }, { path: 'logo.png', state: 'notWritten', reason: 'binary' }], log: [] } }
         }
         case 'fileDiff': return { value: { path: body.path, state: 'conflict', diff: '-a\n+b ```' } }
-        case 'syncLog': return { value: { entries: [{ id: 'e2', at: 4, trigger: 'turn', direction: 'both', ok: true, error: null, pushed: ['a'], pulled: [], conflicts: [], notWritten: [] }], more: true } }
+        case 'syncLog': return { value: { entries: [{ id: 'e9', at: 4, trigger: 'turn', direction: 'both', ok: true, error: null, pushed: ['a'], pulled: [], conflicts: [], notWritten: [] }], more: true } }
         case 'sync': return { value: { queued: true } }
         case 'syncPath': return { value: { queued: a.mirrors.some(m => body.path.startsWith(m.root)) } }
         case 'autoSync': a.mirrors.find(m => m.id === body.mirror).autoSync = body.enabled; return { value: {} }
@@ -118,7 +123,7 @@ test('认领窗口关闭或助手未运行时给出设置提示', async () => {
   // 安装页：发给 agent 的一段话和按本版本查找插件目录的终端命令，都放在带复制按钮的代码块里。
   const install = await pc.data('install')
   assert.match(install.body, /```text\n[^`]*hand_setup[^`]*\n```/)
-  assert.match(install.body, /```sh\n\(ls -td [^`]*"version": "0\.5\.3"[^`]*src\/cli\.mjs" setup[^`]*\)\n```/)
+  assert.match(install.body, /```sh\n\(ls -td [^`]*"version": "0\.5\.4"[^`]*src\/cli\.mjs" setup[^`]*\)\n```/)
   assert.match((await pc.act('install', 'check')).error, /安装本机助手/)
   pc.helperDown = false
   pc.helper.window = true
@@ -129,6 +134,27 @@ test('认领窗口关闭或助手未运行时给出设置提示', async () => {
   await settle()
   home = await empty.data('home')
   assert.match(home.rows[0].subtitle, /43813/)
+})
+
+test('插件已更新、助手还是旧版时，请助手自己更新；不支持时给出原因和入口', async () => {
+  const bus = new Map()
+  const pc = computer('mini', 'Mac mini', bus)
+  pc.helper.version = '0.5.3'
+  pc.start()
+  await settle()
+  let self = (await pc.data('home')).rows[0]
+  assert.deepEqual(pc.helper.ops.filter(o => o.version), [{ version: '0.5.4' }])
+  assert.equal(self.badges[0].text, '正在更新')
+
+  const old = computer('book', 'Book', new Map())
+  old.helper.version = '0.5.2'
+  old.helper.upgradeFails = true
+  old.start()
+  await settle()
+  self = (await old.data('home')).rows[0]
+  assert.equal(self.badges[0].text, '版本不一致')
+  assert.match(self.subtitle, /0\.5\.2 还不支持自动更新/)
+  assert.equal(self.actions[0].open.view, 'install')
 })
 
 test('信任档没有默认值，必须显式选择', async () => {
@@ -251,13 +277,13 @@ test('会话事件只触发同步，不等待结果', async () => {
   await settle()
   const ret = await mini.on('session.beforeSend', { sessionId: 's1', session: { project: '/Users/me/Mirrors/book/app' } })
   assert.equal(ret, undefined, '不是镜像项目时不附加说明')
-  mini.on('session.turnEnded', { session: { project: '/Users/me/Mirrors/book/app' } })
+  mini.on('session.turnEnded', { sessionId: 's1', session: { project: '/Users/me/Mirrors/book/app' } })
   mini.on('session.started', { session: { project: 'relative' } })
   await settle()
   const syncs = mini.helper.ops.filter(o => o.path)
   assert.deepEqual(syncs, [
-    { path: '/Users/me/Mirrors/book/app', direction: 'pull', trigger: 'session' },
-    { path: '/Users/me/Mirrors/book/app', direction: 'both', trigger: 'turn' }
+    { path: '/Users/me/Mirrors/book/app', direction: 'pull', trigger: 'session', session: 's1' },
+    { path: '/Users/me/Mirrors/book/app', direction: 'both', trigger: 'turn', session: 's1' }
   ])
 })
 
@@ -315,6 +341,17 @@ test('接手项目、镜像详情、差异、日志和命令视图', async () =>
   await mini.act('mirror', 'autoSync', { params: { mirror: 'm1' } })
   assert.equal(mini.helper.mirrors[0].autoSync, false)
 
+  // 会话改动：按 Kettu 会话列出，点进去是这次对话推送到源电脑的补丁。
+  mini.sessions = [{ id: 's1', title: '改登录页', project: '/Users/me/Mirrors/book/app' }]
+  const sessions = await mini.data('sessions', { mirror: 'm1' })
+  assert.equal(sessions.rows[0].title, '改登录页')
+  assert.match(sessions.rows[0].subtitle, /2 次推送 · 2 个文件/)
+  const talk = await mini.data('entry', sessions.rows[0].actions[0].open.params)
+  assert.equal(talk.title, '改登录页')
+  assert.match(talk.body, /```diff\n--- 推送前\/lib\/a.dart[\s\S]*\+b\n```/)
+  assert.match(talk.body, /`README.md`：没有记录差异/)
+  assert.ok(detail.actions.some(a => a.open?.view === 'sessions'))
+
   const changes = await mini.data('changes', { mirror: 'm1' })
   assert.equal(changes.rows.length, 2)
   const diff = await mini.data('diff', changes.rows[0].actions[0].open.params)
@@ -323,9 +360,10 @@ test('接手项目、镜像详情、差异、日志和命令视图', async () =>
   assert.match(stale.body, /已过期/)
 
   const log = await mini.data('log', { mirror: 'm1' })
-  assert.ok(log.actions.some(a => a.open?.params.before === 'e2'))
+  assert.ok(log.actions.some(a => a.open?.params.before === 'e9'))
   const entry = await mini.data('entry', log.rows[0].actions[0].open.params)
   assert.match(entry.body, /推送到源电脑/)
+  assert.match(entry.body, /```diff\n--- 推送前\/lib\/a.dart/, '同步记录里也能看到这次推送的差异')
 
   const jobs = await mini.data('jobs', { mirror: 'm1' })
   const job = await mini.data('job', jobs.rows[0].actions[0].open.params)

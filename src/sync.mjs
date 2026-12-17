@@ -2,13 +2,27 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { allowed, content, git, read, same, scan, textEntry, tracked, validateNames, write } from './files.mjs'
+import { allowed, content, read, same, scan, textEntry, validateNames, write } from './files.mjs'
 import { check, failure, home, loadJSON, saveJSON } from './state.mjs'
 
 const dir = m => path.join(home, m.id)
 const index = m => path.join(dir(m), 'index.json')
 const blob = (m, entry) => path.join(dir(m), entry.hash)
+// 每次从镜像推送的补丁单独存放，日志只记文件名；按会话查看「这次对话 brain 改了什么」时读取。
+const patchFile = (m, id) => path.join(dir(m), 'patches', id + '.json')
 export const details = m => loadJSON(index(m))
+export const patches = (m, id) => fs.existsSync(patchFile(m, id)) ? loadJSON(patchFile(m, id)) : {}
+
+// 镜像目录的身份：目录被移走后在原处重建，设备号或 inode 会变。
+export const dirId = root => { const s = fs.statSync(root); return s.dev + ':' + s.ino }
+
+// 0.5.3 及以前的镜像里有一个只存同步快照的 .git，确认是本工具建的再删掉。
+function dropSnapshotRepo(m) {
+  const gitDir = path.join(m.root, '.git')
+  if (!fs.lstatSync(gitDir, { throwIfNoEntry: false })?.isDirectory()) return
+  const author = spawnSync('git', ['log', '-1', '--format=%an'], { cwd: m.root, encoding: 'utf8' }).stdout?.trim()
+  if (author === 'Remote Hand') fs.rmSync(gitDir, { recursive: true, force: true })
+}
 
 export function initialize(m) {
   fs.mkdirSync(dir(m), { mode: 0o700 })
@@ -36,8 +50,12 @@ function decide(base, local, hand, tracked) {
 
 async function compare(m, call, base) {
   // 镜像目录被移走又重建时，空目录不能被视为用户删除了所有文件。
-  check(fs.lstatSync(path.join(m.root, '.git'), { throwIfNoEntry: false })?.isDirectory(),
-    '镜像仓库已移走或损坏，停止同步', 'not_found')
+  const id = fs.existsSync(m.root) ? dirId(m.root) : null
+  if (id && !m.rootId) {
+    dropSnapshotRepo(m)
+    m.rootId = id
+  }
+  check(id && id === m.rootId, '镜像目录已移走或重建，停止同步', 'not_found')
   const local = scan(m.root, base.keys())
   const known = [...new Set([...local.keys(), ...base.keys()])]
   const result = await call({ op: 'scan', known })
@@ -109,19 +127,6 @@ async function upload(call, files, written) {
   check(!result.error, result.error, result.code)
 }
 
-function snapshot(m, paths) {
-  try {
-    check(fs.lstatSync(path.join(m.root, '.git')).isDirectory(), '镜像 Git 目录无效')
-    const indexed = tracked(m.root)
-    const files = paths.filter(name => indexed.has(name) || fs.lstatSync(path.join(m.root, name), { throwIfNoEntry: false }))
-    if (files.length) git(m.root, ['--literal-pathspecs', 'add', '-f', '-A', '--pathspec-from-file=-',
-      '--pathspec-file-nul'], files.join('\0') + '\0')
-    git(m.root, ['commit', '--allow-empty', '-q', '-m', '同步镜像快照'])
-  } catch (e) {
-    console.error('snapshot failed', e.message)
-  }
-}
-
 async function resolve(m, call, row, args, advance) {
   check(row?.state === 'conflict' && [row.hand, row.local].every(e => !e || e.type === 'text'),
     '只能处理当前有冲突的文本路径', 'conflict')
@@ -150,12 +155,14 @@ export function validateSync({ direction, paths }) {
   check(paths === undefined || (Array.isArray(paths) && paths.length && paths.every(allowed)), '同步路径无效')
 }
 
-export async function sync(m, call, save, { trigger, direction, paths, resolution }) {
+export async function sync(m, call, save, { trigger, direction, paths, resolution, session }) {
   const data = details(m)
   const base = new Map(data.base)
   const done = []
-  const entry = { id: randomUUID(), at: Date.now(), trigger, direction, ok: false, error: null,
-    pushed: [], pulled: [], conflicts: [], notWritten: [] }
+  const entry = { id: randomUUID(), at: Date.now(), trigger, direction, session: session ?? m.session ?? null,
+    ok: false, error: null, pushed: [], pulled: [], conflicts: [], notWritten: [] }
+  const pushedPatches = {}
+  let patchBudget = 100000
   function advance(name, next, bytes) {
     if (next?.type === 'text' && !fs.existsSync(blob(m, next)))
       fs.writeFileSync(blob(m, next), bytes, { mode: 0o600 })
@@ -197,6 +204,13 @@ export async function sync(m, call, save, { trigger, direction, paths, resolutio
       const pushes = selected.filter(r => r.state === 'push' && direction !== 'pull')
       for (const batch of batches(pushes, 'local')) {
         const files = batch.map(r => ({ ...r, next: r.local, bytes: content(m.root, r.path, r.local) }))
+        // 推送前源电脑上的内容就是基线（state 为 push 时源电脑没改过），补丁 = 基线 → 推送的内容。
+        for (const f of files) {
+          if (patchBudget <= 0) break
+          const text = patch(m, f.path, '推送后', base.get(f.path), f.next, f.bytes, '推送前').slice(0, 20000)
+          pushedPatches[f.path] = text
+          patchBudget -= text.length
+        }
         await upload(call, files, f => {
           advance(f.path, f.next, f.bytes)
           entry.pushed.push(f.path)
@@ -204,7 +218,6 @@ export async function sync(m, call, save, { trigger, direction, paths, resolutio
       }
     }
     entry.ok = true
-    snapshot(m, done)
   } catch (e) {
     error = e
     entry.error = failure(e).error
@@ -220,8 +233,13 @@ export async function sync(m, call, save, { trigger, direction, paths, resolutio
     entry[key] = entry[key].slice(0, left)
     left -= entry[key].length
   }
+  if (entry.pushed.length) {
+    const kept = Object.fromEntries(entry.pushed.filter(p => p in pushedPatches).map(p => [p, pushedPatches[p]]))
+    fs.mkdirSync(path.dirname(patchFile(m, entry.id)), { recursive: true, mode: 0o700 })
+    saveJSON(patchFile(m, entry.id), kept)
+  }
   data.log.unshift(entry)
-  data.log.length = Math.min(data.log.length, 500)
+  for (const old of data.log.splice(500)) fs.rmSync(patchFile(m, old.id), { force: true })
   const current = new Set([...base.values()].map(f => f.hash))
   const old = new Set(data.base.map(([, f]) => f.hash))
   data.base = [...base]
@@ -234,8 +252,8 @@ export async function sync(m, call, save, { trigger, direction, paths, resolutio
   return entry
 }
 
-function patch(m, name, label, base, next, bytes) {
-  const header = '--- 基线/' + name + '\n+++ ' + label + '/' + name + '\n'
+function patch(m, name, label, base, next, bytes, from = '基线') {
+  const header = '--- ' + from + '/' + name + '\n+++ ' + label + '/' + name + '\n'
   if (same(base, next)) return header
   if ([base, next].some(f => f && f.type !== 'text')) return header + '非文本文件\n'
   const result = spawnSync('git', ['diff', '--no-index', '--no-ext-diff', '--no-color', '--',
@@ -243,7 +261,7 @@ function patch(m, name, label, base, next, bytes) {
     maxBuffer: 48 << 20, cwd: home })
   check([0, 1].includes(result.status), '无法生成差异', 'internal')
   const start = result.stdout.indexOf('@@ ')
-  const mode = base?.mode !== next?.mode ? 'mode ' + (base?.mode ?? 0).toString(8) +
+  const mode = base && next && base.mode !== next.mode ? 'mode ' + (base?.mode ?? 0).toString(8) +
     ' → ' + (next?.mode ?? 0).toString(8) + '\n' : ''
   return header + mode + (start < 0 ? '' : result.stdout.slice(start))
 }

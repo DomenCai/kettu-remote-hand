@@ -1,4 +1,4 @@
-# Kettu Remote Hand 0.5.3
+# Kettu Remote Hand 0.5.4
 
 用另一台电脑上的 Claude、Codex 等账号，改这台电脑上的项目。
 
@@ -19,11 +19,11 @@ flowchart LR
 
    对方会自动应答，不用在对方电脑上操作，但对方的 Kettu 要开着。
 3. **在干活的电脑上镜像一个项目。** 面板点「镜像一个项目」，从列表里选源电脑的项目（列表来自源电脑在 Kettu 里开过会话的项目），也可以手填路径。镜像放在 `~/Mirrors/<源电脑名>/<项目目录名>`。
-4. **把镜像加成 Kettu 项目，开会话。** 在 Kettu 里添加项目，选镜像文件夹（镜像页可复制路径）。之后在这个项目里用任意 agent 直接提需求。
+4. **把镜像加成 Kettu 项目，开会话。** 在 Kettu 里添加项目，选镜像文件夹（镜像页可复制路径）。之后在这个项目里用任意 agent 直接提需求。想看这次对话改了什么，打开面板镜像页的「会话改动」。
 
 面板首页最上面一行「下一步」会按当前状态提示该做什么。
 
-0.5.x 与 0.4.x 不兼容。它不读取，也不删除旧目录 `~/.kettu-remote-hand`；旧助手停用后可以自行删除该目录。插件升级后不用重装本机助手：agent 第一次调用远程助手的工具时，MCP 会自动修复。
+0.5.x 与 0.4.x 不兼容。它不读取，也不删除旧目录 `~/.kettu-remote-hand`；旧助手停用后可以自行删除该目录。插件升级后不用重装本机助手：打开面板时，本机助手会自己换成新版本（从 0.5.4 起支持）；agent 第一次调用远程助手的工具时，MCP 也会自动修复。
 
 ## 日常使用
 
@@ -32,7 +32,8 @@ flowchart LR
 - **不写回的改动。** 二进制只在源电脑，镜像里新建或修改的二进制不会写回。看图用 `hand_view`；改二进制用 `hand_exec` 在源电脑完成。符号链接改动、源电脑 Git 忽略的路径、删除未跟踪文件、超过 16 MiB 的文本，也都不写回，在面板上标为「不写回」。
 - **命令。** 测试、构建、Git 一律用 `hand_exec` 在源电脑真实项目根执行，不要求两端一致。需要源电脑看到镜像的改动时，先 `hand_sync push`。不能执行时报告，不在镜像电脑上回退执行。
 - **agent 怎么知道这是镜像。** 镜像会话的第一条消息会附上一段「Remote Hand 镜像说明」（插件的发送前钩子，对 Claude、Codex 等所有 agent 都有效）；Claude 另外会加载镜像专用的 `CLAUDE.local.md`。
-- **镜像专用文件。** 镜像目录里有一个镜像专用的 `.git`（每次同步后自动提交快照，让 Kettu 的差异视图显示上次同步以来的改动），以及一份镜像专用的 `CLAUDE.local.md`。两者都不同步。不要在镜像里 commit 或切分支。
+- **镜像不是 Git 仓库。** 真实的 Git 只有源电脑上那一份；在镜像里跑 `git` 会直接报错，agent 会改用 `hand_exec`。镜像里有一份镜像专用的 `CLAUDE.local.md`，不同步。0.5.3 及以前建的镜像里有一个只存同步快照的 `.git`，升级后第一次同步时自动删除（只删作者是 Remote Hand 的）。
+- **这次对话改了什么。** 每次从镜像推送到源电脑，助手都记下补丁（推送前 → 推送后），并按 Kettu 会话归属：轮次结束的推送带会话 id，agent 自己发起的推送归到镜像当前的会话。面板镜像页「会话改动」按会话列出，点进去是这次对话推送的全部差异；同步日志里每次推送也能看到差异。只算从镜像推出去的改动，从源电脑拉来的不算。同一镜像同时开两个会话时，agent 自己发起的推送可能归错会话。
 - **派发。** `hand_info` 返回源电脑的 `hostId` 和 `handRoot`，可用于 `start_session` 把工作派回源电脑上的 agent。派发前先 push。
 
 ## 面板
@@ -45,6 +46,7 @@ flowchart LR
 | 安装本机助手 | 两种安装方式（发给 agent 的一段话、终端命令，都带复制按钮），检查本机助手 |
 | 电脑详情 | 双向权限、隧道、自检；修改授权、逐个项目开关执行权限、撤销配对 |
 | 镜像 | 目录、计数、最近同步、当前差异；立即同步、暂停或恢复自动同步 |
+| 会话改动 | 按 Kettu 会话列出这次对话从镜像推送到源电脑的改动，点进去看全部差异 |
 | 文件变化、差异 | 每个路径的状态和原因，三方差异 |
 | 同步日志 | 每次同步的触发、方向、推送、拉取、冲突、不写回清单，分页 |
 | 命令记录 | 命令状态、输出首段和末尾，可取消 |
@@ -113,7 +115,7 @@ npm run bundle                    # 生成 dist/remote-hand/ 独立插件目录
 
 ```json
 {
-  "version": "0.5.3",
+  "version": "0.5.4",
   "device": { "id": "…", "name": "MacMini" },
   "peers": [{
     "id": "<对端设备 id>",
@@ -180,20 +182,24 @@ npm run bundle                    # 生成 dist/remote-hand/ 独立插件目录
 #### 镜像（镜像电脑）
 
 - `{"op":"peerProjects","peer"}` → `{"value":{"level","projects":[{root, exec}],"known"?}}`：经隧道取对端当前授予本机的权限。`full` 时 projects 为空数组，`known` 为对端面板上报的项目根目录列表（可能为空，面板此时让用户手填路径）。
+- `{"op":"sessionChanges","mirror"}` → `{"value":{"sessions":[{"session","first","last","pushes","files":[…]}]}}`：按会话汇总从镜像推送的改动。
+- `{"op":"pushPatches","mirror","session"|"entry"}` → `{"value":{"entries":[{"id","at","trigger","pushed","patches":{路径: 补丁}}],"more"}}`：一个会话或一次同步推送的补丁，最近的在前，总量 ≤200 KB；0.5.4 以前的推送没有补丁。
+- `{"op":"upgrade","version"}` → `{"value":{"started":bool}}`：面板发现插件版本比助手新时调用。助手在自己所在插件目录的同级 `v-*` 目录里找 `plugin.json` 版本相同的那份，以独立进程运行它的 `cli.mjs repair`，重新注册 LaunchAgent 并替换本进程；找不到时 `not_found`。版本相同时 `started:false`。
 - `{"op":"knownProjects","roots":[…]}`（源电脑）→ `{"value":{"known":[…]}}`：面板上报本机在 Kettu 里开过会话的项目目录（≤200 个），助手只保留 Git 工作树根、去掉本机镜像目录，完全信任的对端自检时随权限一起取回。
 - `{"op":"mirrorCreate","peer","handRoot","name"?}` → `{"value":{"mirror":<mirror 对象>}}`，立即返回 `state:"creating"`，后台首次拉取。`name` 可选，用于同一源项目建第二份镜像。
 - `{"op":"mirror","mirror"}` → `{"value":{"mirror":<mirror 对象>,"changes":[{"path","state"}],"log":[<最近 20 条同步记录>]}}`。change `state`：`push`、`pull`、`conflict`、`notWritten`（另带 `reason`：`binary`/`symlink`/`ignored`/`untracked_delete`/`too_large`）。
 - `{"op":"syncLog","mirror","before"?}` → `{"value":{"entries":[…],"more":bool}}`，每页 50 条，按时间倒序。entry：`{"id","at","trigger","direction","ok","error","pushed":[path],"pulled":[path],"conflicts":[path],"notWritten":[path]}`；单条文件清单最多 200 项，超出带 `"truncated":true`。
 - `{"op":"fileDiff","mirror","path"}` → `{"value":{"path","state","diff"}}`：只读统一 diff（基线 → 镜像、基线 → 源电脑两段），diff 文本 ≤ 20000 字符，超出截断并带 `"truncated":true`。
 - `{"op":"sync","mirror","direction"}` → `{"value":{"queued":true}}`：`direction` 为 `pull`/`push`/`both`，trigger 记为 `panel`。
-- `{"op":"syncPath","path","direction","trigger"}` → `{"value":{"queued":bool}}`：面板在会话事件时调用。`path` 是 Kettu `SessionInfo.project`；助手找出 root 等于或包含该路径的镜像，`autoSync` 为 true 时排队同步，否则 `queued:false`；不是镜像时 `queued:false`（不报错）。`trigger`：`session`（会话开始/发送消息）、`turn`（一轮结束）。
+- `{"op":"syncPath","path","direction","trigger","session"?}` → `{"value":{"queued":bool}}`：面板在会话事件时调用。`session` 为 Kettu 会话 id，助手记为该镜像当前的会话，本次及之后 agent 发起的推送都归到它。`path` 是 Kettu `SessionInfo.project`；助手找出 root 等于或包含该路径的镜像，`autoSync` 为 true 时排队同步，否则 `queued:false`；不是镜像时 `queued:false`（不报错）。`trigger`：`session`（会话开始/发送消息）、`turn`（一轮结束）。
 - `{"op":"autoSync","mirror","enabled"}` → `{"value":{}}`。
 - 命令记录：`{"op":"jobs","mirror"}` → `{"value":{"jobs":[{job, command, started, status, exit, signal}]}}`；`{"op":"job","mirror","job"}` → `{"value":{job, command, started, status, exit, signal, stdout, stderr, stdoutTail, stderrTail, truncated}}`（stdout/stderr 为首段，≤ 16384 码元）；`{"op":"cancel","mirror","job"}` → `{"value":{job, status}}`。
 
 ### 面板侧的触发约定
 
-- `session.started`、`session.beforeSend`：`syncPath(direction:"pull", trigger:"session")`。
-- `session.turnEnded`：`syncPath(direction:"both", trigger:"turn")`。
+- `session.started`、`session.beforeSend`：`syncPath(direction:"pull", trigger:"session", session)`。
+- `session.turnEnded`：`syncPath(direction:"both", trigger:"turn", session)`。
+- 首页发现 `overview.version` 与面板版本不同时调用 `upgrade`，一分钟内不重复；失败时在「本机」一行显示原因和「更新本机助手」入口。
 - 面板对每个 `received` 非空的对端维护一条 `remote.forward` 隧道，变更时调用 `tunnel`。
 - `session.beforeSend`：会话所在目录在某个镜像内时，每个会话的第一条消息附上「Remote Hand 镜像说明」（源项目位置和命令、Git、二进制、冲突的规则），让不读 `CLAUDE.local.md` 的 agent（如 Codex）也知道这是镜像。
 - 有对端获得完全信任时，面板每次核对隧道都用 `sessions.list` 取本机会话的项目目录，调用 `knownProjects` 上报。
