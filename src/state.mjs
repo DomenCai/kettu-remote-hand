@@ -1,85 +1,72 @@
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
-import { randomUUID } from 'node:crypto'
-import { check, git, revision } from './files.mjs'
+import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto'
 
-const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/
-export function taskId(id) {
-  check(typeof id === 'string' && uuid.test(id), 'invalid task')
-  return id
+export const version = '0.5.0'
+export const home = path.resolve(process.env.REMOTE_HAND_HOME || path.join(os.homedir(), '.remote-hand'))
+export const socketPath = path.join(home, 'control.sock')
+export const port = Number(process.env.REMOTE_HAND_PORT || 43811)
+export const panelPort = Number(process.env.REMOTE_HAND_PANEL_PORT || 43813)
+export const validPort = p => Number.isInteger(p) && p > 0 && p < 65536
+export const hash = data => createHash('sha256').update(data).digest('hex')
+export const size = value => Buffer.byteLength(JSON.stringify(value))
+export const object = v => v !== null && typeof v === 'object' && !Array.isArray(v)
+export const inside = (root, file) => file === root || file.startsWith(root + path.sep)
+
+export function check(ok, message = '参数无效', code = 'invalid') {
+  if (!ok) throw Object.assign(Error(message), { business: code })
 }
 
-export function saveJSON(file, data) {
-  const temp = file + '.' + randomUUID()
+export function failure(e) {
+  if (e.business) return { error: e.message, code: e.business }
+  if (e instanceof SyntaxError) return { error: 'JSON 格式错误', code: 'invalid' }
+  console.error(e)
+  return { error: '助手操作失败，请检查日志（' + (e.code || 'internal') + '）', code: 'internal' }
+}
+
+export function prepareHome() {
+  fs.mkdirSync(home, { recursive: true, mode: 0o700 })
+  check(fs.lstatSync(home).isDirectory() && fs.statSync(home).uid === process.getuid(), '状态目录不安全')
+  fs.chmodSync(home, 0o700)
+}
+
+export function saveJSON(target, data) {
+  const temp = target + '.' + randomUUID()
   fs.writeFileSync(temp, JSON.stringify(data), { flag: 'wx', mode: 0o600 })
-  fs.renameSync(temp, file)
+  fs.renameSync(temp, target)
 }
 
-function record(c, task) {
-  return path.join(c.home, taskId(task) + '.json')
-}
+export const loadJSON = file => JSON.parse(fs.readFileSync(file, 'utf8'))
 
-export function save(c, task, data) {
-  saveJSON(record(c, task), { root: c.root, project: c.project, ...data })
-}
-
-export function load(c, task, pending = false) {
-  const file = record(c, task)
-  check(fs.existsSync(file), 'unknown task')
-  const data = JSON.parse(fs.readFileSync(file, 'utf8'))
-  check(data.root === c.root && data.project === c.project, 'wrong project')
-  check(pending || !data.pending, 'initial sync incomplete, prepare again')
-  return { mode: 'isolated', ...data }
-}
-
-export function tasks(c, pending = false) {
-  const list = []
-  for (const name of fs.readdirSync(c.home)) {
-    if (!name.endsWith('.json') || !uuid.test(name.slice(0, -5))) continue
-    const task = name.slice(0, -5)
-    const data = JSON.parse(fs.readFileSync(record(c, task), 'utf8'))
-    if (data.project !== c.project || data.root !== c.root || (data.pending && !pending)) continue
-    list.push({ task, mode: data.mode ?? 'isolated', createdAt: data.createdAt,
-      path: c.role === 'hand' ? data.displayPath : data.dir })
+export function loadState() {
+  const file = path.join(home, 'state.json')
+  let state
+  if (fs.existsSync(file)) state = loadJSON(file)
+  else {
+    const keys = generateKeyPairSync('x25519')
+    const pub = keys.publicKey.export({ format: 'der', type: 'spki' })
+    state = {
+      device: { id: hash(pub).slice(0, 32), name: os.hostname() },
+      publicKey: pub.toString('base64'),
+      privateKey: keys.privateKey.export({ format: 'pem', type: 'pkcs8' }),
+      peers: [], mirrors: [], jobs: [], claimUntil: 0, tokenHash: null
+    }
   }
-  return list.sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))
-}
-
-export function atRoot(root) {
-  check(fs.realpathSync(root) === root && fs.statSync(root).isDirectory(), 'root changed')
-}
-
-export function initialize(c) {
-  if (c.role === 'hand') return revision(c.root)
-  const root = c.root
-  fs.mkdirSync(root, { recursive: true })
-  atRoot(root)
-  if (!fs.readdirSync(root).length) {
-    git(root, ['init', '-b', 'main', '--template='])
-    git(root, ['commit', '--allow-empty', '-m', 'Remote Hand'])
-    fs.writeFileSync(path.join(root, '.git', 'remote-hand'), c.project)
+  state.save = () => saveJSON(file, state)
+  state.peer = id => {
+    const peer = state.peers.find(p => p.id === id)
+    check(peer, '找不到已配对设备', 'unknown_peer')
+    return peer
   }
-  check(fs.lstatSync(path.join(root, '.git')).isDirectory() &&
-    fs.readFileSync(path.join(root, '.git', 'remote-hand'), 'utf8') === c.project &&
-    !git(root, ['remote']).trim(), 'use a dedicated local mirror')
-  fs.mkdirSync(c.tasks, { recursive: true })
-  atRoot(c.tasks)
-  c.cache = path.join(c.home, 'objects-' + c.project)
-  fs.mkdirSync(c.cache, { recursive: true })
-  atRoot(c.cache)
+  state.save()
+  return state
 }
 
-export function mirror(c, task, data) {
-  const { dir, head, mode } = data
-  atRoot(c.root)
-  atRoot(dir)
-  if (mode === 'persistent') {
-    check(dir === c.root && revision(dir) === head, 'mirror HEAD changed')
-  } else {
-    check(dir === path.join(c.tasks, task), 'wrong worktree')
-    const metadata = path.join(c.root, '.git', 'worktrees', task)
-    check(fs.readFileSync(path.join(dir, '.git'), 'utf8').trim() === 'gitdir: ' + metadata &&
-      fs.readFileSync(path.join(metadata, 'HEAD'), 'utf8').trim() === head, 'mirror HEAD changed')
-  }
-  return dir
+export function publicPeer({ key, ...peer }) {
+  return peer
+}
+
+export function overview({ device, peers, mirrors, jobs }) {
+  return { version, device, peers: peers.map(publicPeer), mirrors, jobs }
 }
