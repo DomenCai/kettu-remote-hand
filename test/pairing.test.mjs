@@ -52,6 +52,9 @@ test('四步配对、防篡改、项目授权、实时改档、撤销和忘记',
   assert.throws(() => exec(), /forbidden/)
   await hand.api('grant', { peer: brain.device.id, level: 'full' })
   assert.equal((await brain.api('check', { peer })).level, 'full')
+  // 完全信任时，源电脑面板上报的项目列表只留 Git 根目录，镜像端经自检取回。
+  assert.deepEqual((await hand.api('knownProjects', { roots: [repo, dir, '/nope', 'relative'] })).known, [repo])
+  assert.deepEqual((await brain.api('peerProjects', { peer })).known, [repo])
   assert.equal(exec().stdout.trim(), repo)
   fs.symlinkSync(dir, path.join(repo, 'outside'))
   assert.throws(() => exec('outside'), /链接/)

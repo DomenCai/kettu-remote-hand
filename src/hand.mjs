@@ -5,10 +5,11 @@ import { jobRequest } from './jobs.mjs'
 
 const images = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' }
 
-export function hand(peer, msg) {
+export function hand(peer, msg, state) {
   const access = peer.granted
   check(access, '对端没有授予访问权限', 'forbidden')
-  if (msg.op === 'check') return access
+  // 完全信任时附上本机面板上报的项目列表，供对方「镜像一个项目」时直接选择。
+  if (msg.op === 'check') return access.level === 'full' ? { ...access, known: state.known ?? [] } : access
   const full = access.level === 'full'
   const project = access.projects?.find(p => p.root === msg.root)
   check(full || project, '未获该项目授权', 'forbidden')

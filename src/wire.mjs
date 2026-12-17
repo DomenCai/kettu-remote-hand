@@ -102,7 +102,7 @@ export function tunnel(state, handle) {
     check(Number.isSafeInteger(time) && time >= started && Math.abs(now - time) <= 60000 && !seen.has(nonce))
     for (const [id, expires] of seen) if (expires < now) seen.delete(id)
     seen.set(nonce, time + 60000)
-    return seal(key, nonce, await answer(() => handle(peer, msg)))
+    return seal(key, nonce, await answer(() => handle(peer, msg, state)))
   })
 }
 

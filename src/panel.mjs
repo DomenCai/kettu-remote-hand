@@ -3,6 +3,7 @@ import { timingSafeEqual } from 'node:crypto'
 import { check, failure, hash, object, overview, validPort } from './state.mjs'
 import { answer, body, remote } from './wire.mjs'
 import { pairing } from './pairing.mjs'
+import { gitRoot } from './files.mjs'
 
 const tokenPattern = /^[a-f0-9]{64}$/
 
@@ -30,6 +31,20 @@ export function panel(state, mirrors) {
       peer.tunnelPort = msg.localPort
       state.save()
       return {}
+    }
+    if (op === 'knownProjects') {
+      // 面板上报本机在 Kettu 里用过的项目目录；只留 Git 工作树根，去掉本机的镜像目录。
+      check(Array.isArray(msg.roots) && msg.roots.length <= 200, '项目列表无效')
+      const known = new Set()
+      for (const item of msg.roots) {
+        try {
+          const root = gitRoot(item)
+          if (!state.mirrors.some(m => m.root === root)) known.add(root)
+        } catch {}
+      }
+      state.known = [...known]
+      state.save()
+      return { known: state.known }
     }
     if (op === 'check' || op === 'peerProjects') {
       const peer = state.peer(msg.peer)

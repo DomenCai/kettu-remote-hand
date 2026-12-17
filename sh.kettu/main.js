@@ -1,6 +1,6 @@
 // Remote Hand 面板脚本：认领本机助手、维护到源电脑的隧道、转交配对消息、
 // 按会话事件触发同步，并只读展示配对、镜像、同步日志和命令。接口见 README「面板接口」。
-const version = '0.5.2'
+const version = '0.5.3'
 const channel = 'remote-hand'
 const recheck = 60000
 const pairTtl = 600000
@@ -89,6 +89,8 @@ async function api(op, args = {}, timeoutMs = 20000) {
 // ---------- 隧道：本机对每台给了本机权限的源电脑维护一条转发 ----------
 
 let tunnels = { at: 0, running: null, states: {} }
+// 最近一次的 overview 和 Kettu 主机列表：发送前钩子只有 500 ms，显示电脑名也不必每次查。
+const cache = { o: null, hosts: [] }
 let timer = null
 
 function ensureTunnels(force = false) {
@@ -104,9 +106,11 @@ function ensureTunnels(force = false) {
 async function reconcile() {
   const states = {}
   try {
-    const o = await api('overview')
+    const o = await overview()
     const wanted = o.peers.filter(p => p.received)
     const hosts = await kettu.call('remote.hosts.list')
+    cache.hosts = hosts
+    if (o.peers.some(p => p.granted?.level === 'full')) await reportProjects().catch(() => {})
     const open = await kettu.call('remote.forward.list')
     const match = (t, p) => t.hostId === p.hostId && t.remotePort === p.port
     // 列表只含本插件的隧道：不再需要的一律关闭。
@@ -165,8 +169,45 @@ function onSession(direction, trigger) {
       .catch(() => {})
   }
 }
-kettu.on('session.started', onSession('pull', 'session'))
-kettu.on('session.beforeSend', event => { onSession('pull', 'session')(event) })
+const mirrorOf = (o, path) => o?.mirrors.find(m => path === m.root || path.startsWith(m.root + '/'))
+
+// 镜像里开过会话，首页的「下一步」就不再提示添加项目。
+async function markUsed(path) {
+  const m = mirrorOf(cache.o, path)
+  if (!m) return
+  const used = (await kettu.call('storage.get', 'used')) ?? []
+  if (!used.includes(m.id)) await kettu.call('storage.set', 'used', [...used, m.id].slice(-100))
+}
+
+function mirrorNote(m, peer) {
+  return [
+    '本项目是 Remote Hand 镜像，源项目在 ' + nameOf(peer) + ' 的 ' + m.handRoot + '。镜像只放文本文件，自动和源电脑同步：会话开始和发消息时拉取，每轮结束写回。',
+    '- 测试、构建、Git 一律用 hand_exec 在源电脑执行。需要源电脑看到本轮改动时，先 hand_sync（direction="push"）。不能执行就报告，不要在本机执行。',
+    '- 不要在镜像里 git commit、切分支或回退；镜像里的 .git 只给同步用。',
+    '- 二进制只在源电脑：看图用 hand_view，新增或替换二进制用 hand_exec。',
+    '- 冲突用 hand_diff 查看，用 hand_resolve 处理。',
+    '完整规则见项目根目录的 CLAUDE.local.md。'
+  ].join('\n')
+}
+
+// 每个镜像会话的第一条消息附上镜像说明，对 Claude、Codex 等所有 agent 都有效（Codex 不读 CLAUDE.local.md）。
+const noted = new Set()
+kettu.on('session.started', event => {
+  onSession('pull', 'session')(event)
+  markUsed(event?.session?.project).catch(() => {})
+})
+kettu.on('session.beforeSend', async event => {
+  onSession('pull', 'session')(event)
+  const path = event?.session?.project
+  const id = event?.sessionId
+  if (typeof path !== 'string' || typeof id !== 'string' || noted.has(id)) return
+  const o = cache.o ?? (cache.o = await api('overview', {}, 300).catch(() => null))
+  const m = mirrorOf(o, path)
+  if (!m) return
+  noted.add(id)
+  markUsed(path).catch(() => {})
+  return { attach: [{ title: 'Remote Hand 镜像说明', text: mirrorNote(m, o.peers.find(p => p.id === m.peer)) }] }
+})
 kettu.on('session.turnEnded', onSession('both', 'turn'))
 kettu.on('settings.changed', () => ensureTunnels(true))
 kettu.on('action.run', async () => ({ open: { view: 'home' } }))
@@ -326,7 +367,20 @@ function remember(key, value) {
 }
 
 async function overview() {
-  return api('overview')
+  cache.o = await api('overview')
+  return cache.o
+}
+
+// 对方在 Kettu 里的电脑名；没有就用对方助手报的主机名。
+function nameOf(peer) {
+  return cache.hosts.find(h => h.id === peer?.hostId)?.name ?? peer?.name ?? '对方电脑'
+}
+
+// 源电脑：把本机在 Kettu 里开过会话的项目目录报给助手，对方「镜像一个项目」时可直接选。
+async function reportProjects() {
+  const { sessions } = await kettu.call('sessions.list', { limit: 200, includeArchived: true })
+  const roots = [...new Set(sessions.map(s => s.project).filter(p => typeof p === 'string' && p.startsWith('/')))]
+  await api('knownProjects', { roots: roots.slice(0, 200) })
 }
 
 async function peerOf(id) {
@@ -358,6 +412,9 @@ async function home() {
     subtitle: 'Remote Hand ' + o.version + ' · 设备 ' + short(o.device.id),
     badges: [badge(o.version === version ? '助手正常' : '版本不一致', o.version === version ? 'success' : 'warning')]
   }]
+  const used = (await kettu.call('storage.get', 'used')) ?? []
+  const step = nextStep(o, await pairing(), used)
+  if (step) rows.push({ id: 'next', title: step.title, subtitle: step.text, icon: 'flag', badges: [badge(step.badge ?? '下一步', 'info')] })
   const p = await pairing()
   if (p && (p.state !== 'done' || Date.now() - p.at < 60000)) {
     const expired = p.state === 'waiting' && Date.now() - p.started > pairTtl
@@ -389,7 +446,7 @@ async function home() {
       if (peer.check && !peer.check.ok) badges.push(badge('自检失败', 'danger'))
     }
     rows.push({
-      id: 'peer.' + peer.id, title: peer.name, icon: 'user', subtitle: roles.join('\n'), badges,
+      id: 'peer.' + peer.id, title: nameOf(peer), icon: 'user', subtitle: roles.join('\n'), badges,
       actions: [link('peer', '查看', { peer: peer.id })]
     })
   }
@@ -401,7 +458,7 @@ async function home() {
     if (c.push) badges.push(badge(c.push + ' 待推送', 'info'))
     if (!m.autoSync) badges.push(badge('自动同步已暂停', 'warning'))
     rows.push({
-      id: 'mirror.' + m.id, title: base(m.handRoot) + ' ← ' + (peer?.name ?? short(m.peer)), icon: 'folder',
+      id: 'mirror.' + m.id, title: base(m.handRoot) + ' ← ' + nameOf(peer), icon: 'folder',
       subtitle: m.root, mono: true, badges, end: m.lastSync ? ago(m.lastSync.at) : '未同步',
       actions: [link('mirror', '查看', { mirror: m.id })]
     })
@@ -413,17 +470,11 @@ async function home() {
       actions: [link('job', '查看', { mirror: j.mirror, job: j.job })]
     })
   }
-  if (!o.peers.length) {
-    rows.push({
-      id: 'hint', title: '还没有配对电脑', icon: 'info',
-      subtitle: '在放真实项目的源电脑上点「配对电脑」，选择本机并选择信任档。两台电脑都要安装并启用本插件。'
-    })
-  }
   return {
     rows,
     actions: [
       link('pair', '配对电脑', {}, { icon: 'plus', primary: !o.peers.length }),
-      link('take', '接手项目', {}, { icon: 'folder', disabled: !o.peers.some(p => p.received) }),
+      link('take', '镜像一个项目', {}, { icon: 'folder', disabled: !o.peers.some(p => p.received), primary: o.peers.some(p => p.received) && !o.mirrors.length }),
       button('refresh', '刷新', { icon: 'reload' })
     ]
   }
@@ -445,6 +496,38 @@ function installView() {
       '10 分钟内点下面的「检查本机助手」，面板会自动认领本机助手。插件设置里的本机助手地址要手动保存为 `http://127.0.0.1:43813`。'
     ].join('\n\n'),
     actions: [button('check', '检查本机助手', { icon: 'reload', primary: true })]
+  }
+}
+
+// 首页最上面的一行「下一步」：按当前状态告诉用户接下来做什么。
+function nextStep(o, p, used) {
+  if (!o.peers.length) {
+    if (p?.state === 'waiting') return null
+    return {
+      title: '配对两台电脑',
+      text: '在项目所在的电脑（源电脑）上点「配对电脑」，选择要用来干活的电脑并选信任档；对方会自动应答。两台电脑都要装好本机助手。'
+    }
+  }
+  const sources = o.peers.filter(x => x.received)
+  if (!sources.length) {
+    return {
+      title: '去对方电脑镜像项目',
+      text: '本机是项目所在的电脑，已授权给 ' + o.peers.map(nameOf).join('、') + '。在对方电脑的远程助手里点「镜像一个项目」，之后在那边开会话干活。'
+    }
+  }
+  if (!o.mirrors.length) {
+    return { title: '镜像一个项目', text: '点下面的「镜像一个项目」，选择 ' + sources.map(nameOf).join('、') + ' 上的项目，本机会拉取一份文本副本。' }
+  }
+  const fresh = o.mirrors.find(m => m.state !== 'error' && !used.includes(m.id))
+  if (fresh) {
+    return {
+      title: '把镜像加成 Kettu 项目',
+      text: '在 Kettu 里添加项目，选择文件夹 ' + fresh.root + '（镜像页可复制路径），然后在这个项目里开会话。'
+    }
+  }
+  return {
+    title: '在镜像项目里开会话', badge: '用法',
+    text: '用任意 agent 直接提需求。会话开始和发消息时自动拉取，每轮结束自动写回源电脑；测试、构建、Git 由 agent 回源电脑执行。'
   }
 }
 
@@ -484,15 +567,15 @@ async function peerView({ peer: id }) {
   }
   if (p.received) actions.push(button('check', '重新自检', { icon: 'reload' }))
   actions.push(p.granted
-    ? button('revoke', '撤销配对', { destructive: true, confirm: '撤销与 ' + p.name + ' 的配对？对方将立即无法同步和执行命令，本机与它的双向授权都会删除。' })
-    : button('forget', '忘记这台电脑', { destructive: true, confirm: '删除与 ' + p.name + ' 的配对？本机的镜像目录会保留，但无法再同步。' }))
+    ? button('revoke', '撤销配对', { destructive: true, confirm: '撤销与 ' + nameOf(p) + ' 的配对？对方将立即无法同步和执行命令，本机与它的双向授权都会删除。' })
+    : button('forget', '忘记这台电脑', { destructive: true, confirm: '删除与 ' + nameOf(p) + ' 的配对？本机的镜像目录会保留，但无法再同步。' }))
   const list = projects => (projects ?? []).map(x => '- `' + x.root + '`' + (x.exec ? '（可执行命令）' : '（仅同步文件）')).join('\n')
   const body = [
     p.granted?.level === 'projects' ? '**本机授权给它的项目**\n\n' + list(p.granted.projects) : '',
     p.received?.level === 'projects' ? '**它授权给本机的项目**\n\n' + list(p.received.projects) : ''
   ].filter(Boolean).join('\n\n')
   return {
-    title: p.name, icon: 'user',
+    title: nameOf(p), icon: 'user',
     badges: [p.granted && badge('源电脑：本机', 'info'), p.received && badge('源电脑：对方', 'info')].filter(Boolean),
     fields: [
       field('它对本机项目的权限', access(p.granted)),
@@ -513,7 +596,7 @@ async function grantForm({ peer: id }) {
   need(p.granted, '本机没有授权给这台电脑')
   const projects = p.granted.projects ?? []
   return {
-    scope: [p.name],
+    scope: [nameOf(p)],
     fields: [
       {
         key: 'level', type: 'choice', label: '信任档', value: p.granted.level, description: levelHelp.full + '\n' + levelHelp.projects,
@@ -522,7 +605,7 @@ async function grantForm({ peer: id }) {
       { key: 'projects', type: 'text', label: '授权项目（每行一个）', maxLength: 2000, value: projects.map(x => x.root).join('\n') },
       { key: 'exec', type: 'switch', label: '允许在这些项目执行命令', value: projects.length > 0 && projects.every(x => x.exec), description: '保存后对列出的全部项目生效；逐个调整用「项目执行权限」。' }
     ],
-    submit: button('grant', '保存授权', { primary: true, confirm: '修改对 ' + p.name + ' 的授权？立即生效。' })
+    submit: button('grant', '保存授权', { primary: true, confirm: '修改对 ' + nameOf(p) + ' 的授权？立即生效。' })
   }
 }
 
@@ -530,13 +613,13 @@ async function grantsView({ peer: id }) {
   const { p } = await peerOf(id)
   need(p.granted?.level === 'projects', '只有按项目授权才有项目列表')
   return {
-    scope: [p.name],
+    scope: [nameOf(p)],
     rows: p.granted.projects.map((x, i) => ({
       id: String(i), title: base(x.root), subtitle: x.root, mono: true, icon: 'folder',
       badges: [badge(x.exec ? '可执行命令' : '仅同步文件', x.exec ? 'warning' : 'neutral')],
       actions: [
-        button('toggle', x.exec ? '禁止执行命令' : '允许执行命令', { confirm: (x.exec ? '禁止 ' : '允许 ') + p.name + ' 在 ' + x.root + ' 执行命令？' }),
-        button('remove', '移除授权', { destructive: true, confirm: '不再允许 ' + p.name + ' 镜像 ' + x.root + '？' })
+        button('toggle', x.exec ? '禁止执行命令' : '允许执行命令', { confirm: (x.exec ? '禁止 ' : '允许 ') + nameOf(p) + ' 在 ' + x.root + ' 执行命令？' }),
+        button('remove', '移除授权', { destructive: true, confirm: '不再允许 ' + nameOf(p) + ' 镜像 ' + x.root + '？' })
       ]
     })),
     empty: { title: '没有授权项目' },
@@ -547,21 +630,29 @@ async function grantsView({ peer: id }) {
 async function takeForm() {
   const o = await overview()
   const peers = o.peers.filter(p => p.received)
-  need(peers.length, '还没有电脑授权给本机。请在源电脑的远程助手里配对本机。')
-  const lines = []
+  need(peers.length, '还没有电脑授权给本机。请在项目所在的电脑（源电脑）的远程助手里配对本机。')
+  // 现场向每台源电脑取一次授权和项目列表；取不到就用上次自检的结果。
+  const choices = []
   for (const p of peers) {
-    if (p.received.level === 'full') lines.push(p.name + '：完全信任，可填它上面任意 Git 项目根目录')
-    else lines.push(p.name + '：' + p.received.projects.map(x => x.root).join('、'))
+    const access = await api('peerProjects', { peer: p.id }).catch(() => p.received)
+    const roots = access.level === 'full' ? access.known ?? [] : (access.projects ?? []).map(x => x.root)
+    for (const root of roots) choices.push({ peer: p.id, root, label: nameOf(p) + ' · ' + base(root) })
   }
-  return {
-    scope: ['在本机建镜像'],
-    fields: [
-      { key: 'peer', type: 'choice', label: '源电脑', options: peers.map(p => ({ value: p.id, label: p.name })), value: peers.length === 1 ? peers[0].id : undefined },
-      { key: 'handRoot', type: 'text', label: '源电脑上的项目目录', required: true, maxLength: 1000, placeholder: '/Users/me/Developer/project', description: '可用的项目：\n' + lines.join('\n') },
-      { key: 'name', type: 'text', label: '镜像名（可选）', maxLength: 64, description: '同一个项目要建第二份镜像时填写，用于隔离并行工作。' }
-    ],
-    submit: button('take', '建立镜像', { primary: true })
+  remember('take', choices.slice(0, 100))
+  const options = [{ value: 'manual', label: '手动填写路径' }, ...choices.slice(0, 100).map((c, i) => ({ value: String(i), label: c.label }))]
+  const fields = [{
+    key: 'project', type: 'choice', label: '项目', options, value: choices.length ? '0' : 'manual',
+    description: choices.length ? '列出源电脑在 Kettu 里开过会话的项目，或授权给本机的项目。不在列表里就选「手动填写路径」。'
+      : '源电脑还没有报来项目列表，请手动填写路径。'
+  }]
+  if (peers.length > 1) {
+    fields.push({ key: 'peer', type: 'choice', label: '源电脑（手动填写时）', options: peers.map(p => ({ value: p.id, label: nameOf(p) })), value: peers[0].id })
   }
+  fields.push(
+    { key: 'handRoot', type: 'text', label: '源电脑上的项目目录（手动填写时）', maxLength: 1000, placeholder: '/Users/me/Developer/project', description: '项目 Git 根目录的绝对路径。' },
+    { key: 'name', type: 'text', label: '镜像名（可选）', maxLength: 64, description: '同一个项目要建第二份镜像时填写，用于隔离并行工作。' }
+  )
+  return { scope: ['在本机建镜像'], fields, submit: button('take', '建立镜像', { primary: true }) }
 }
 
 async function mirrorView({ mirror: id }) {
@@ -575,7 +666,7 @@ async function mirrorView({ mirror: id }) {
   if (changes.length > 30) lines.push('- …另有 ' + (changes.length - 30) + ' 项，见「文件变化」')
   return {
     title: base(m.handRoot), icon: 'folder',
-    subtitle: '源电脑 ' + (peer?.name ?? short(m.peer)),
+    subtitle: '源电脑 ' + nameOf(peer),
     badges: [
       badge(mirrorStates[m.state] ?? m.state, m.state === 'ready' ? 'success' : m.state === 'error' ? 'danger' : 'info'),
       badge(m.autoSync ? '自动同步' : '自动同步已暂停', m.autoSync ? 'neutral' : 'warning')
@@ -589,7 +680,8 @@ async function mirrorView({ mirror: id }) {
     ],
     body: [
       lines.length ? '**当前差异**\n\n' + lines.join('\n') : '镜像与源电脑一致。',
-      '在 Kettu 里把镜像目录注册为项目后，就能在这台电脑上用它开会话（可让 agent 调用 register_project）。冲突由 agent 用 hand_diff / hand_resolve 处理。'
+      '**怎么用**：在 Kettu 里添加项目，选择下面这个文件夹，然后在这个项目里开会话。冲突由 agent 用 hand_diff / hand_resolve 处理。',
+      '```text\n' + m.root + '\n```'
     ].join('\n\n'),
     actions: [
       button('sync', '立即同步', { icon: 'reload', primary: true }),
@@ -781,12 +873,12 @@ async function operate({ view, action, row, params = {}, values = {} }) {
       await api('revoke', { peer: p.id })
       await send(p.hostId, { step: 'refresh', from }).catch(() => {})
       await ensureTunnels(true)
-      return { open: { view: 'home' }, notice: '已撤销与 ' + p.name + ' 的配对' }
+      return { open: { view: 'home' }, notice: '已撤销与 ' + nameOf(p) + ' 的配对' }
     }
     if (action === 'forget') {
       await api('forget', { peer: p.id })
       await ensureTunnels(true)
-      return { open: { view: 'home' }, notice: '已删除与 ' + p.name + ' 的配对' }
+      return { open: { view: 'home' }, notice: '已删除与 ' + nameOf(p) + ' 的配对' }
     }
   }
   if (view === 'grant' && action === 'grant') {
@@ -810,12 +902,21 @@ async function operate({ view, action, row, params = {}, values = {} }) {
     return { notice: '授权已更新' }
   }
   if (view === 'take' && action === 'take') {
-    need(typeof values.peer === 'string' && values.peer, '请选择源电脑')
-    const handRoot = String(values.handRoot ?? '').trim()
-    need(handRoot.startsWith('/'), '项目目录必须是源电脑上的绝对路径')
+    let peer, handRoot
+    if (values.project === 'manual' || values.project === undefined) {
+      const o = await overview()
+      peer = typeof values.peer === 'string' ? values.peer : o.peers.find(p => p.received)?.id
+      handRoot = String(values.handRoot ?? '').trim()
+      need(handRoot.startsWith('/'), '请填写源电脑上项目的绝对路径')
+    } else {
+      const choice = memo.get('take')?.[Number(values.project)]
+      need(choice, '列表已过期，请重新打开本页')
+      ;({ peer, root: handRoot } = choice)
+    }
+    need(peer, '请选择源电脑')
     const name = String(values.name ?? '').trim()
     await ensureTunnels(true)
-    const { mirror } = await api('mirrorCreate', name ? { peer: values.peer, handRoot, name } : { peer: values.peer, handRoot })
+    const { mirror } = await api('mirrorCreate', name ? { peer, handRoot, name } : { peer, handRoot })
     return { open: { view: 'mirror', params: { mirror: mirror.id } }, notice: '正在首次拉取，完成后状态会变为就绪。' }
   }
   if (view === 'mirror') {

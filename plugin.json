@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "kettu-remote-hand",
   "displayName": "Remote Hand",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "description": "在另一台已配对电脑上用本地镜像改项目，自动与源电脑同步，测试、构建和 Git 回源电脑执行。",
   "extensions": {
     "sh.kettu": {
@@ -38,7 +38,7 @@
         { "id": "peer", "kind": "detail", "title": { "en": "Computer", "zh-CN": "电脑详情" } },
         { "id": "grant", "kind": "form", "title": { "en": "Access", "zh-CN": "修改授权" } },
         { "id": "grants", "kind": "list", "title": { "en": "Projects", "zh-CN": "授权项目" } },
-        { "id": "take", "kind": "form", "title": { "en": "Mirror a project", "zh-CN": "接手项目" } },
+        { "id": "take", "kind": "form", "title": { "en": "Mirror a project", "zh-CN": "镜像一个项目" } },
         { "id": "mirror", "kind": "detail", "title": { "en": "Mirror", "zh-CN": "镜像" } },
         { "id": "changes", "kind": "list", "title": { "en": "Changes", "zh-CN": "文件变化" } },
         { "id": "diff", "kind": "detail", "title": { "en": "Diff", "zh-CN": "文件差异" } },

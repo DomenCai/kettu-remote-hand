@@ -11,7 +11,7 @@ function assistant(device) {
       a.ops.push(op === 'claim' ? { op } : body)
       const peer = id => a.peers.find(p => p.id === id)
       switch (op) {
-        case 'overview': return { value: { version: '0.5.2', device: a.device, peers: a.peers, mirrors: a.mirrors, jobs: a.jobs } }
+        case 'overview': return { value: { version: '0.5.3', device: a.device, peers: a.peers, mirrors: a.mirrors, jobs: a.jobs } }
         case 'pairStart':
           if (a.peers.some(p => p.hostId === body.hostId)) return { error: 'already paired', code: 'invalid' }
           a.pending = body
@@ -31,6 +31,8 @@ function assistant(device) {
           return { value: { peer: p } }
         }
         case 'tunnel': peer(body.peer).tunnelPort = body.localPort; return { value: {} }
+        case 'knownProjects': a.known = body.roots; return { value: { known: body.roots } }
+        case 'peerProjects': return { value: { projects: [], ...peer(body.peer).received, known: a.peerKnown ?? [] } }
         case 'check': {
           const p = peer(body.peer)
           p.check = { ok: true, at: 5, error: null }
@@ -116,7 +118,7 @@ test('认领窗口关闭或助手未运行时给出设置提示', async () => {
   // 安装页：发给 agent 的一段话和按本版本查找插件目录的终端命令，都放在带复制按钮的代码块里。
   const install = await pc.data('install')
   assert.match(install.body, /```text\n[^`]*hand_setup[^`]*\n```/)
-  assert.match(install.body, /```sh\n\(ls -td [^`]*"version": "0\.5\.2"[^`]*src\/cli\.mjs" setup[^`]*\)\n```/)
+  assert.match(install.body, /```sh\n\(ls -td [^`]*"version": "0\.5\.3"[^`]*src\/cli\.mjs" setup[^`]*\)\n```/)
   assert.match((await pc.act('install', 'check')).error, /安装本机助手/)
   pc.helperDown = false
   pc.helper.window = true
@@ -247,8 +249,8 @@ test('会话事件只触发同步，不等待结果', async () => {
   const mini = computer('mini', 'Mac mini', bus)
   mini.start()
   await settle()
-  const ret = mini.on('session.beforeSend', { session: { project: '/Users/me/Mirrors/book/app' } })
-  assert.equal(ret, undefined)
+  const ret = await mini.on('session.beforeSend', { sessionId: 's1', session: { project: '/Users/me/Mirrors/book/app' } })
+  assert.equal(ret, undefined, '不是镜像项目时不附加说明')
   mini.on('session.turnEnded', { session: { project: '/Users/me/Mirrors/book/app' } })
   mini.on('session.started', { session: { project: 'relative' } })
   await settle()
@@ -270,21 +272,45 @@ test('接手项目、镜像详情、差异、日志和命令视图', async () =>
   await settle()
   const peer = mini.helper.peers[0].id
 
-  const take = await mini.data('take')
-  assert.equal(take.fields[0].value, peer)
-  assert.match(take.fields[1].description, /完全信任/)
-  const bad = await mini.act('take', 'take', { values: { peer, handRoot: 'app', name: '' } })
-  assert.match(bad.error, /绝对路径/)
-  const r = await mini.act('take', 'take', { values: { peer, handRoot: '/Users/me/app', name: '' } })
-  assert.deepEqual(r.open, { view: 'mirror', params: { mirror: 'm1' } })
+  // 源电脑把 Kettu 里开过会话的项目报给自己的助手；镜像端从对方取回后可直接选。
+  book.sessions = [{ project: '/Users/me/app' }, { project: '/Users/me/app' }, { project: '/tmp/scratch' }]
+  await book.act('home', 'refresh')
+  assert.deepEqual(book.helper.known, ['/Users/me/app', '/tmp/scratch'])
+  assert.equal((await book.data('home')).rows.find(r => r.id === 'next').title, '去对方电脑镜像项目')
+  assert.equal((await mini.data('home')).rows.find(r => r.id === 'next').title, '镜像一个项目')
 
-  const home = await mini.data('home')
+  mini.helper.peerKnown = ['/Users/me/app']
+  const take = await mini.data('take')
+  assert.deepEqual(take.fields[0].options.map(o => o.label), ['手动填写路径', 'Book · app'])
+  assert.equal(take.fields[0].value, '0')
+  assert.ok(!take.fields.some(f => f.key === 'peer'), '只有一台源电脑时不用选')
+  const bad = await mini.act('take', 'take', { values: { project: 'manual', handRoot: 'app', name: '' } })
+  assert.match(bad.error, /绝对路径/)
+  const r = await mini.act('take', 'take', { values: { project: '0', handRoot: '', name: '' } })
+  assert.deepEqual(r.open, { view: 'mirror', params: { mirror: 'm1' } })
+  assert.deepEqual(mini.helper.ops.at(-1), { peer, handRoot: '/Users/me/app' })
+
+  let home = await mini.data('home')
   const row = home.rows.find(r => r.id === 'mirror.m1')
   assert.deepEqual(row.badges.map(b => b.text), ['首次拉取中', '1 个冲突', '1 待推送'])
+  assert.equal(home.rows.find(r => r.id === 'next').title, '把镜像加成 Kettu 项目')
+
+  // 镜像会话的第一条消息附上镜像说明（对所有 agent 有效），同一会话只附一次。
+  const project = '/Users/me/Mirrors/book/app/lib'
+  const first = await mini.on('session.beforeSend', { sessionId: 's1', session: { project } })
+  assert.equal(first.attach.length, 1)
+  assert.match(first.attach[0].text, /hand_exec/)
+  assert.match(first.attach[0].text, /Book 的 \/Users\/me\/app/)
+  assert.equal(await mini.on('session.beforeSend', { sessionId: 's1', session: { project } }), undefined)
+  assert.ok((await mini.on('session.beforeSend', { sessionId: 's2', session: { project } })).attach)
+  await settle()
+  home = await mini.data('home')
+  assert.equal(home.rows.find(r => r.id === 'next').badges[0].text, '用法')
 
   const detail = await mini.data('mirror', { mirror: 'm1' })
   assert.match(detail.body, /冲突：`src\/a.js`/)
   assert.match(detail.body, /不写回（二进制）：`logo.png`/)
+  assert.match(detail.body, /```text\n\/Users\/me\/Mirrors\/book\/app\n```/)
   assert.equal((await mini.act('mirror', 'sync', { params: { mirror: 'm1' } })).notice, '已开始同步，稍后刷新查看结果')
   await mini.act('mirror', 'autoSync', { params: { mirror: 'm1' } })
   assert.equal(mini.helper.mirrors[0].autoSync, false)

@@ -40,6 +40,7 @@ export function computer(hostId, name, bus, { apiUrl = 'http://127.0.0.1:43813',
           if (pc.helperDown) throw new Error('ECONNREFUSED')
           return pc.helper.fetch(key, value)
         case 'remote.hosts.list': return [...bus.values()].map(o => ({ id: o.hostId, name: o.name, platform: 'darwin', online: !o.offline, isSelf: o === pc }))
+        case 'sessions.list': return { sessions: structuredClone(pc.sessions ?? []) }
         case 'remote.forward.list': return structuredClone(pc.tunnels)
         case 'remote.forward.open': {
           const t = { id: 't' + (++n), hostId: key.hostId, remotePort: key.remotePort, localHost: '127.0.0.1', localPort: forward ? forward(key.hostId, key.remotePort) : 50000 + n, createdAt: 1 }

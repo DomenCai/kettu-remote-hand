@@ -1,33 +1,29 @@
-# Kettu Remote Hand 0.5.2
+# Kettu Remote Hand 0.5.3
 
-用另一台电脑上的 Claude 或 Codex 账号，改这台电脑上的项目。
+用另一台电脑上的 Claude、Codex 等账号，改这台电脑上的项目。
 
-- **源电脑**放真实 Git 项目和公司凭据。所有测试、构建、Git 都在源电脑执行。
-- **镜像电脑**在本地镜像里用原生工具改代码。镜像和源电脑自动同步，只同步文本文件。命令经 `hand_exec` 回源电脑执行。
-- 一台电脑可以对不同对端同时是两种角色。每台电脑只跑一个本机助手。
+```mermaid
+flowchart LR
+  A["项目所在的电脑（源电脑）<br/>真实 Git 项目、公司凭据<br/>测试、构建、Git 在这里跑"] <-- 自动同步文本文件 --> B["干活的电脑（镜像电脑）<br/>本地镜像，用本机账号的 agent 改代码"]
+  B -- hand_exec 执行命令 --> A
+```
 
-0.5.x 与 0.4.x 不兼容。它不读取，也不删除旧目录 `~/.kettu-remote-hand`；旧助手停用后可以自行删除该目录。
+## 四步上手
 
-## 第一次使用
+1. **两台电脑都装好。** 两台 Mac 先在 Kettu 里配对，允许端口转发；都要有 Node.js 22+ 和 Git。在 Kettu 从 GitHub 安装 `DomenCai/kettu-remote-hand`（两台必须同一来源），启用脚本、MCP 和 Skill。然后打开「远程助手」面板，按页面提示：
+   - 在插件设置里手动保存「本机助手地址」`http://127.0.0.1:43813`；
+   - 点「安装本机助手」，复制页面上的话发给任意 agent，或复制命令在终端运行；10 分钟内点「检查本机助手」。
+2. **在源电脑上配对。** 面板点「配对电脑」，选干活的电脑，再选信任档（必选，没有默认值）：
+   - **完全信任**：对方可镜像本机任意 Git 项目，并能以本机当前用户身份执行任意命令（可读写本机任何文件、使用本机 Git 凭据）。只给你自己的电脑。
+   - **按项目授权**：对方只能镜像列出的项目；打开「允许执行命令」的项目才能跑测试、构建和 Git。
 
-1. **安装插件。** 两台 Mac 在 Kettu 中配对，允许端口转发。两端都需要 Node.js 22+ 和 Git。在 Kettu 从 GitHub 安装 `DomenCai/kettu-remote-hand`。两端必须使用同一来源，插件 ID 才会一致，面板之间才能互发配对消息。安装后启用脚本、MCP 和 Skill。
-2. **安装本机助手。** 每台电脑都做一次。打开「远程助手」面板，点「安装本机助手」，二选一：
-   - **让 agent 安装**：复制页面上的一段话，在 Kettu 里开一个会话（无项目也可以），发给任意 agent。它会调用 `hand_setup`，安装 LaunchAgent 常驻助手，并打开 10 分钟的认领窗口。
-   - **终端运行**：复制页面上的命令，在终端运行。命令会在 Kettu 的插件目录里找到本版本，执行 `node src/cli.mjs setup`。
+   对方会自动应答，不用在对方电脑上操作，但对方的 Kettu 要开着。
+3. **在干活的电脑上镜像一个项目。** 面板点「镜像一个项目」，从列表里选源电脑的项目（列表来自源电脑在 Kettu 里开过会话的项目），也可以手填路径。镜像放在 `~/Mirrors/<源电脑名>/<项目目录名>`。
+4. **把镜像加成 Kettu 项目，开会话。** 在 Kettu 里添加项目，选镜像文件夹（镜像页可复制路径）。之后在这个项目里用任意 agent 直接提需求。
 
-   然后在插件设置里手动保存「本机助手地址」`http://127.0.0.1:43813`。Kettu 只放行用户亲手保存的地址，agent 改不了这一项。10 分钟内在面板点「检查本机助手」，面板会自动认领本机助手，不需要复制任何令牌。
+面板首页最上面一行「下一步」会按当前状态提示该做什么。
 
-   插件升级后不用重装：agent 第一次调用远程助手的工具时，MCP 会发现 LaunchAgent 还指向旧版本目录，自动修复并重启助手。
-3. **配对。** 在源电脑的面板点「配对电脑」，选择对方，再选择信任档。信任档没有默认值，必须自己选：
-   - **完全信任**：对方可以镜像本机任意 Git 项目，并能以本机当前用户身份执行任意命令（可读写本机任何文件、使用本机的 Git 凭据）。只给你自己的、完全可信的电脑。
-   - **按项目授权**：对方只能镜像列出的项目。只有打开「允许执行命令」的项目才能跑测试、构建和 Git，否则只能同步文件。
-
-   对方面板会自动应答，并建立隧道、自检。无需在对方电脑上操作，但对方的 Kettu 要开着。
-4. **建镜像。** 在镜像电脑上有两种方式：
-   - 让 agent 调用 `hand_mirror({handRoot: "<源电脑项目路径>"})`。
-   - 在面板点「接手项目」。
-
-   镜像默认放在 `~/Mirrors/<源电脑名>/<项目目录名>`。完成首次拉取后，把该目录注册为 Kettu 项目（agent 可用 `register_project`），之后就在这个项目里开会话。
+0.5.x 与 0.4.x 不兼容。它不读取，也不删除旧目录 `~/.kettu-remote-hand`；旧助手停用后可以自行删除该目录。插件升级后不用重装本机助手：agent 第一次调用远程助手的工具时，MCP 会自动修复。
 
 ## 日常使用
 
@@ -35,6 +31,7 @@
 - **冲突。** 两边改了同一文件，且内容不同，就是冲突。冲突两边都不写，交给 agent 用 `hand_diff` 看、用 `hand_resolve` 处理，不需要人逐个确认。人可以在面板查看文件变化、差异和同步日志。
 - **不写回的改动。** 二进制只在源电脑，镜像里新建或修改的二进制不会写回。看图用 `hand_view`；改二进制用 `hand_exec` 在源电脑完成。符号链接改动、源电脑 Git 忽略的路径、删除未跟踪文件、超过 16 MiB 的文本，也都不写回，在面板上标为「不写回」。
 - **命令。** 测试、构建、Git 一律用 `hand_exec` 在源电脑真实项目根执行，不要求两端一致。需要源电脑看到镜像的改动时，先 `hand_sync push`。不能执行时报告，不在镜像电脑上回退执行。
+- **agent 怎么知道这是镜像。** 镜像会话的第一条消息会附上一段「Remote Hand 镜像说明」（插件的发送前钩子，对 Claude、Codex 等所有 agent 都有效）；Claude 另外会加载镜像专用的 `CLAUDE.local.md`。
 - **镜像专用文件。** 镜像目录里有一个镜像专用的 `.git`（每次同步后自动提交快照，让 Kettu 的差异视图显示上次同步以来的改动），以及一份镜像专用的 `CLAUDE.local.md`。两者都不同步。不要在镜像里 commit 或切分支。
 - **派发。** `hand_info` 返回源电脑的 `hostId` 和 `handRoot`，可用于 `start_session` 把工作派回源电脑上的 agent。派发前先 push。
 
@@ -44,7 +41,7 @@
 
 | 页面 | 内容 |
 | --- | --- |
-| 首页 | 本机助手、配对进度、已配对电脑（双向权限、隧道、自检）、镜像（状态、冲突和待推送数、最近同步）、运行中的命令 |
+| 首页 | 下一步提示、本机助手、配对进度、已配对电脑（双向权限、隧道、自检）、镜像（状态、冲突和待推送数、最近同步）、运行中的命令 |
 | 安装本机助手 | 两种安装方式（发给 agent 的一段话、终端命令，都带复制按钮），检查本机助手 |
 | 电脑详情 | 双向权限、隧道、自检；修改授权、逐个项目开关执行权限、撤销配对 |
 | 镜像 | 目录、计数、最近同步、当前差异；立即同步、暂停或恢复自动同步 |
@@ -116,7 +113,7 @@ npm run bundle                    # 生成 dist/remote-hand/ 独立插件目录
 
 ```json
 {
-  "version": "0.5.2",
+  "version": "0.5.3",
   "device": { "id": "…", "name": "MacMini" },
   "peers": [{
     "id": "<对端设备 id>",
@@ -182,7 +179,8 @@ npm run bundle                    # 生成 dist/remote-hand/ 独立插件目录
 
 #### 镜像（镜像电脑）
 
-- `{"op":"peerProjects","peer"}` → `{"value":{"level","projects":[{root, exec}]}}`：`full` 时 projects 为空数组（面板让用户手填路径）。
+- `{"op":"peerProjects","peer"}` → `{"value":{"level","projects":[{root, exec}],"known"?}}`：经隧道取对端当前授予本机的权限。`full` 时 projects 为空数组，`known` 为对端面板上报的项目根目录列表（可能为空，面板此时让用户手填路径）。
+- `{"op":"knownProjects","roots":[…]}`（源电脑）→ `{"value":{"known":[…]}}`：面板上报本机在 Kettu 里开过会话的项目目录（≤200 个），助手只保留 Git 工作树根、去掉本机镜像目录，完全信任的对端自检时随权限一起取回。
 - `{"op":"mirrorCreate","peer","handRoot","name"?}` → `{"value":{"mirror":<mirror 对象>}}`，立即返回 `state:"creating"`，后台首次拉取。`name` 可选，用于同一源项目建第二份镜像。
 - `{"op":"mirror","mirror"}` → `{"value":{"mirror":<mirror 对象>,"changes":[{"path","state"}],"log":[<最近 20 条同步记录>]}}`。change `state`：`push`、`pull`、`conflict`、`notWritten`（另带 `reason`：`binary`/`symlink`/`ignored`/`untracked_delete`/`too_large`）。
 - `{"op":"syncLog","mirror","before"?}` → `{"value":{"entries":[…],"more":bool}}`，每页 50 条，按时间倒序。entry：`{"id","at","trigger","direction","ok","error","pushed":[path],"pulled":[path],"conflicts":[path],"notWritten":[path]}`；单条文件清单最多 200 项，超出带 `"truncated":true`。
@@ -197,3 +195,5 @@ npm run bundle                    # 生成 dist/remote-hand/ 独立插件目录
 - `session.started`、`session.beforeSend`：`syncPath(direction:"pull", trigger:"session")`。
 - `session.turnEnded`：`syncPath(direction:"both", trigger:"turn")`。
 - 面板对每个 `received` 非空的对端维护一条 `remote.forward` 隧道，变更时调用 `tunnel`。
+- `session.beforeSend`：会话所在目录在某个镜像内时，每个会话的第一条消息附上「Remote Hand 镜像说明」（源项目位置和命令、Git、二进制、冲突的规则），让不读 `CLAUDE.local.md` 的 agent（如 Codex）也知道这是镜像。
+- 有对端获得完全信任时，面板每次核对隧道都用 `sessions.list` 取本机会话的项目目录，调用 `knownProjects` 上报。
