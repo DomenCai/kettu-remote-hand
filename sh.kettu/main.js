@@ -1,6 +1,6 @@
-// Remote Hand 0.5.0 面板脚本：认领本机助手、维护到源电脑的隧道、转交配对消息、
+// Remote Hand 面板脚本：认领本机助手、维护到源电脑的隧道、转交配对消息、
 // 按会话事件触发同步，并只读展示配对、镜像、同步日志和命令。接口见 README「面板接口」。
-const version = '0.5.0'
+const version = '0.5.1'
 const channel = 'remote-hand'
 const recheck = 60000
 const pairTtl = 600000
@@ -15,8 +15,15 @@ class ApiError extends PanelError {
 const fail = message => { throw new PanelError(message) }
 const need = (ok, message) => { if (!ok) fail(message) }
 
-const setupHint = '本机助手未就绪。在任意会话里让 agent 调用 hand_setup 安装并启动本机助手，再刷新本面板。'
-const urlHint = '请在插件设置保存本机助手地址 http://127.0.0.1:43813（可让 agent 用 change_settings 保存）。'
+const setupHint = '本机助手未就绪。点「安装本机助手」，按说明让 agent 安装或在终端运行一条命令，再刷新本面板。'
+const urlHint = '请在插件设置里填写本机助手地址 http://127.0.0.1:43813 并保存（只能手动保存，agent 改不了这一项）。'
+const claimHint = '本机助手的认领窗口已关闭。点「安装本机助手」，再安装一次即可重新打开窗口，10 分钟内刷新本面板。'
+
+// 安装本机助手的两种方式。命令按插件名和版本号找到 Kettu 里本版本的目录，升级后版本目录名会变，不能写死。
+const installPrompt = '请调用 Remote Hand 插件的 hand_setup 工具，安装并启动本机远程助手，完成后告诉我结果。'
+const installCommand = 'ls -td "$HOME/Library/Application Support/Kettu/marketplace/kettu-plugins"/*/v-*/ | while IFS= read -r d; do ' +
+  'grep -q \'"name": "kettu-remote-hand"\' "$d/plugin.json" && grep -q \'"version": "' + version + '"\' "$d/plugin.json" && ' +
+  '{ node "${d}src/cli.mjs" setup; exit 0; }; done || echo "没找到 Remote Hand ' + version + '，请确认已在 Kettu 安装并启用本插件"'
 
 // ---------- 本机助手 ----------
 
@@ -55,9 +62,7 @@ async function token(url) {
     const data = await post(url, { op: 'claim', token: fresh }, null, 5000)
     need(!data.denied, setupHint)
     if (data.error) {
-      fail(data.code === 'forbidden'
-        ? '本机助手的认领窗口已关闭。让 agent 调用 hand_setup 重新打开，10 分钟内刷新本面板。'
-        : data.error)
+      fail(data.code === 'forbidden' ? claimHint : data.error)
     }
     await kettu.call('storage.set', 'token', fresh)
     return fresh
@@ -72,7 +77,7 @@ async function api(op, args = {}, timeoutMs = 20000) {
     if (data.denied) {
       // 令牌已被作废（setup --reset-panel 或重装）：丢掉本地令牌，重新认领一次。
       await kettu.call('storage.delete', 'token')
-      need(attempt === 0, '本机助手拒绝了面板令牌。让 agent 调用 hand_setup 后刷新本面板。')
+      need(attempt === 0, '本机助手拒绝了面板令牌。' + claimHint)
       continue
     }
     if (data.error) throw new ApiError(String(data.error).slice(0, 300), data.code)
@@ -171,6 +176,9 @@ exports.ensure_tunnel = async (args = {}) => {
 }
 
 // ---------- 配对：源电脑发起，消息经 remote.stream 在两端面板之间原样转交 ----------
+// Kettu 的 remote.message.fromHostId 实际是对方的设备 id，和 remote.hosts.list / stream.send 用的主机 id
+// 不是一回事，所以消息寻址不用它：配对靠随机配对号对应，应答方把应答发给每台在线电脑并注明收件主机 id，
+// 发起方在确认里回传这个 id，应答方由此得知发起方的主机 id；配对后的通知带发送方助手的设备 id。
 
 async function send(hostId, payload) {
   await kettu.call('remote.stream.send', { hostId, channel, payload })
@@ -185,43 +193,75 @@ async function setPairing(p) {
   await kettu.call('storage.set', 'pairing', p)
 }
 
-kettu.on('remote.message', async ({ fromHostId, channel: name, payload }) => {
-  if (name !== channel || !payload || typeof payload !== 'object' || typeof fromHostId !== 'string') return
-  const { step, message: body } = payload
-  if (step === 'offer') {
-    // 镜像电脑：对方要授予本机权限，自动应答。
+// 镜像端收到的最近一次配对邀请，只用于在首页显示进度和失败原因。
+async function setInbound(value) {
+  await kettu.call('storage.set', 'inbound', { ...value, at: Date.now() })
+}
+
+async function others() {
+  return (await kettu.call('remote.hosts.list')).filter(h => !h.isSelf && h.online)
+}
+
+const pairId = value => typeof value === 'string' && /^[a-f0-9]{32}$/.test(value)
+
+async function onOffer(pair, offer) {
+  // 镜像电脑：对方要授予本机权限，自动应答。不知道对方的主机 id，就对每台在线电脑各应答一份。
+  const name = typeof offer?.name === 'string' ? offer.name.slice(0, 100) : '对方电脑'
+  await setInbound({ state: 'waiting', name, pair })
+  let sent = 0
+  let failure = null
+  for (const h of await others()) {
     try {
-      const { message: answer } = await api('pairAccept', { hostId: fromHostId, message: body })
-      await send(fromHostId, { step: 'answer', message: answer })
+      const { message: answer } = await api('pairAccept', { hostId: h.id, message: offer })
+      await send(h.id, { step: 'answer', pair, to: h.id, message: answer })
+      sent++
     } catch (error) {
-      await send(fromHostId, { step: 'error', error: message(error) }).catch(() => {})
+      failure ??= message(error)
     }
-  } else if (step === 'answer') {
+  }
+  if (sent) return
+  const error = failure ?? '本机看不到在线的已配对电脑'
+  await setInbound({ state: 'failed', name, pair, error })
+  for (const h of await others().catch(() => [])) await send(h.id, { step: 'error', pair, error }).catch(() => {})
+}
+
+kettu.on('remote.message', async ({ channel: name, payload }) => {
+  if (name !== channel || !payload || typeof payload !== 'object') return
+  const { step, pair, message: body } = payload
+  if (step === 'offer' && pairId(pair)) {
+    await onOffer(pair, body)
+  } else if (step === 'answer' && pairId(pair) && typeof payload.to === 'string') {
     const p = await pairing()
-    if (!p || p.hostId !== fromHostId || p.state !== 'waiting') return
+    if (!p || p.pair !== pair || p.state !== 'waiting') return
     try {
-      const { peer, message: confirm } = await api('pairComplete', { hostId: fromHostId, message: body })
-      await send(fromHostId, { step: 'confirm', message: confirm })
+      const { peer, message: confirm } = await api('pairComplete', { hostId: p.hostId, message: body })
+      await send(p.hostId, { step: 'confirm', pair, to: payload.to, message: confirm })
       await setPairing({ ...p, state: 'done', peer: peer.id, at: Date.now() })
     } catch (error) {
       await setPairing({ ...p, state: 'failed', error: message(error), at: Date.now() })
     }
-  } else if (step === 'confirm') {
+  } else if (step === 'confirm' && pairId(pair) && typeof payload.to === 'string') {
+    const inbound = await kettu.call('storage.get', 'inbound')
+    const name = inbound?.pair === pair ? inbound.name : '对方电脑'
     try {
-      await api('pairConfirm', { hostId: fromHostId, message: body })
+      // to 是本机在发起方那里的收件主机 id，也就是发起方本身的主机 id；握手证明保证它没有被换掉。
+      await api('pairConfirm', { hostId: payload.to, message: body })
+      await setInbound({ state: 'done', name, pair })
       await ensureTunnels(true)
     } catch (error) {
-      await send(fromHostId, { step: 'error', error: message(error) }).catch(() => {})
+      await setInbound({ state: 'failed', name, pair, error: message(error) })
+      await send(payload.to, { step: 'error', pair, error: message(error) }).catch(() => {})
     }
-  } else if (step === 'error') {
+  } else if (step === 'error' && pairId(pair)) {
     const p = await pairing()
-    if (p && p.hostId === fromHostId && p.state === 'waiting') {
-      await setPairing({ ...p, state: 'failed', error: '对方：' + String(payload.error ?? '未知错误').slice(0, 200), at: Date.now() })
+    if (p && p.pair === pair && p.state !== 'failed') {
+      const note = p.state === 'done' ? '；本机已记下对方，请在电脑详情里撤销后重新配对' : ''
+      await setPairing({ ...p, state: 'failed', error: '对方：' + String(payload.error ?? '未知错误').slice(0, 200) + note, at: Date.now() })
     }
-  } else if (step === 'refresh') {
-    // 源电脑改了授权：重新检查连接并取回最新权限。
+  } else if (step === 'refresh' && typeof payload.from === 'string') {
+    // 源电脑改了授权：重新检查连接并取回最新权限。from 是对方助手的设备 id。
     const o = await api('overview').catch(() => null)
-    const peer = o?.peers.find(p => p.hostId === fromHostId)
+    const peer = o?.peers.find(p => p.id === payload.from)
     if (peer) await api('check', { peer: peer.id }).catch(() => null)
     await ensureTunnels(true)
   }
@@ -308,7 +348,7 @@ async function home() {
   } catch (error) {
     return {
       rows: [{ id: 'setup', title: '本机助手未连接', subtitle: message(error), icon: 'info', badges: [badge('需要设置', 'warning')] }],
-      actions: [button('refresh', '刷新', { icon: 'reload', primary: true })]
+      actions: [link('install', '安装本机助手', {}, { icon: 'tool', primary: true }), button('refresh', '刷新', { icon: 'reload' })]
     }
   }
   const states = (await ensureTunnels().catch(() => ({}))) ?? {}
@@ -327,6 +367,14 @@ async function home() {
       subtitle: p.state === 'failed' ? p.error : expired ? '对方没有响应。确认对方已安装并启用本插件、打开过 Kettu，再重新配对。'
         : p.state === 'done' ? '对方已完成配对' : '已发出邀请，对方的远程助手会自动应答。',
       actions: p.state === 'waiting' && !expired ? [] : [button('pair.clear', '清除提示')]
+    })
+  }
+  const inbound = await kettu.call('storage.get', 'inbound')
+  if (inbound?.at && Date.now() - inbound.at < (inbound.state === 'failed' ? pairTtl : 60000)) {
+    const [text, tone] = { waiting: ['应答中', 'info'], done: ['已完成', 'success'], failed: ['失败', 'danger'] }[inbound.state] ?? ['未知', 'neutral']
+    rows.push({
+      id: 'inbound', title: '收到 ' + inbound.name + ' 的配对邀请', icon: 'link', badges: [badge(text, tone)],
+      subtitle: inbound.state === 'failed' ? inbound.error : inbound.state === 'done' ? '已接受对方的授权' : '已自动应答，等待对方确认。'
     })
   }
   for (const peer of o.peers) {
@@ -377,6 +425,25 @@ async function home() {
       link('take', '接手项目', {}, { icon: 'folder', disabled: !o.peers.some(p => p.received) }),
       button('refresh', '刷新', { icon: 'reload' })
     ]
+  }
+}
+
+function installView() {
+  return {
+    title: '安装本机助手', icon: 'tool',
+    body: [
+      '每台电脑装一次。本机助手是常驻的后台程序，负责配对、同步和执行命令；面板脚本不能启动程序，所以要借 agent 或终端装一次。',
+      '插件升级后，agent 第一次用到远程助手的工具时会自动修复，不用重装。',
+      '### 方式一：让 agent 安装',
+      '复制下面这段话，在 Kettu 里开一个会话（无项目也可以），发给任意 agent。它调用工具时请批准。',
+      '```text\n' + installPrompt + '\n```',
+      '### 方式二：终端运行',
+      '复制下面的命令，打开「终端」粘贴运行。',
+      '```sh\n' + installCommand + '\n```',
+      '### 装好之后',
+      '10 分钟内点下面的「检查本机助手」，面板会自动认领本机助手。插件设置里的本机助手地址要手动保存为 `http://127.0.0.1:43813`。'
+    ].join('\n\n'),
+    actions: [button('check', '检查本机助手', { icon: 'reload', primary: true })]
   }
 }
 
@@ -629,7 +696,7 @@ async function jobView({ mirror: id, job }) {
 }
 
 const views = {
-  home, overview: home, pair: pairForm, peer: peerView, grant: grantForm, grants: grantsView, take: takeForm,
+  home, overview: home, install: installView, pair: pairForm, peer: peerView, grant: grantForm, grants: grantsView, take: takeForm,
   mirror: mirrorView, changes: changesView, diff: diffView, log: logView, entry: entryView, jobs: jobsView, job: jobView
 }
 
@@ -655,9 +722,15 @@ kettu.on('view.data', async ({ view, params = {} }) => {
 
 // ---------- 视图操作 ----------
 
+// 通知对方取回最新授权；from 让对方按助手设备 id 认出本机。
+async function refresh(peer) {
+  const from = (await overview()).device.id
+  await send(peer.hostId, { step: 'refresh', from }).catch(() => {})
+}
+
 async function grant(peer, level, projects) {
   const value = await api('grant', level === 'full' ? { peer: peer.id, level } : { peer: peer.id, level, projects })
-  await send(peer.hostId, { step: 'refresh' }).catch(() => {})
+  await refresh(peer)
   return value
 }
 
@@ -665,6 +738,10 @@ async function operate({ view, action, row, params = {}, values = {} }) {
   if (action === 'refresh') {
     if (view === 'home' || view === 'overview') await ensureTunnels(true)
     return {}
+  }
+  if (view === 'install' && action === 'check') {
+    await overview()
+    return { open: { view: 'home' }, notice: '本机助手已就绪' }
   }
   if (action === 'pair.clear') {
     await kettu.call('storage.delete', 'pairing')
@@ -683,9 +760,10 @@ async function operate({ view, action, row, params = {}, values = {} }) {
     const args = { hostId, hostName: host.name, level }
     if (level === 'projects') args.projects = roots.map(root => ({ root, exec: values.exec === true }))
     const { message: offer } = await api('pairStart', args)
-    await setPairing({ hostId, hostName: host.name, state: 'waiting', started: Date.now(), at: Date.now() })
+    const pair = await kettu.call('random.bytes', 16)
+    await setPairing({ hostId, hostName: host.name, pair, state: 'waiting', started: Date.now(), at: Date.now() })
     try {
-      await send(hostId, { step: 'offer', message: offer })
+      await send(hostId, { step: 'offer', pair, message: offer })
     } catch {
       await setPairing({ hostId, hostName: host.name, state: 'failed', error: '无法把邀请发给对方：确认对方在线、已安装并启用本插件（需从同一 GitHub 来源安装）。', started: Date.now(), at: Date.now() })
     }
@@ -698,8 +776,9 @@ async function operate({ view, action, row, params = {}, values = {} }) {
       return r.ok ? { notice: '自检通过' } : { error: '自检失败：' + (r.error ?? '未知原因') }
     }
     if (action === 'revoke') {
+      const from = (await overview()).device.id
       await api('revoke', { peer: p.id })
-      await send(p.hostId, { step: 'refresh' }).catch(() => {})
+      await send(p.hostId, { step: 'refresh', from }).catch(() => {})
       await ensureTunnels(true)
       return { open: { view: 'home' }, notice: '已撤销与 ' + p.name + ' 的配对' }
     }

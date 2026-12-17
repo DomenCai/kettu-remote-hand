@@ -11,7 +11,7 @@ function assistant(device) {
       a.ops.push(op === 'claim' ? { op } : body)
       const peer = id => a.peers.find(p => p.id === id)
       switch (op) {
-        case 'overview': return { value: { version: '0.5.0', device: a.device, peers: a.peers, mirrors: a.mirrors, jobs: a.jobs } }
+        case 'overview': return { value: { version: '0.5.1', device: a.device, peers: a.peers, mirrors: a.mirrors, jobs: a.jobs } }
         case 'pairStart':
           if (a.peers.some(p => p.hostId === body.hostId)) return { error: 'already paired', code: 'invalid' }
           a.pending = body
@@ -106,11 +106,21 @@ test('认领窗口关闭或助手未运行时给出设置提示', async () => {
   pc.start()
   await settle()
   let home = await pc.data('home')
-  assert.match(home.rows[0].subtitle, /hand_setup/)
+  assert.match(home.rows[0].subtitle, /认领窗口已关闭/)
 
   pc.helperDown = true
   home = await pc.data('home')
-  assert.match(home.rows[0].subtitle, /hand_setup 安装并启动/)
+  assert.match(home.rows[0].subtitle, /安装本机助手/)
+  assert.deepEqual(home.actions.map(a => a.id), ['open.install', 'refresh'])
+
+  // 安装页：发给 agent 的一段话和按本版本查找插件目录的终端命令，都放在带复制按钮的代码块里。
+  const install = await pc.data('install')
+  assert.match(install.body, /```text\n[^`]*hand_setup[^`]*\n```/)
+  assert.match(install.body, /```sh\nls -td [^`]*"version": "0\.5\.1"[^`]*src\/cli\.mjs" setup[^`]*\n```/)
+  assert.match((await pc.act('install', 'check')).error, /安装本机助手/)
+  pc.helperDown = false
+  pc.helper.window = true
+  assert.deepEqual(await pc.act('install', 'check'), { open: { view: 'home' }, notice: '本机助手已就绪' })
 
   const empty = computer('book', 'Book', new Map(), { apiUrl: '' })
   empty.start()
@@ -139,8 +149,11 @@ test('配对经 remote.stream 自动完成，镜像端建立隧道并自检', as
   const bus = new Map()
   const book = computer('book', 'Book', bus)
   const mini = computer('mini', 'Mac mini', bus)
+  // 第三台在线电脑也装了插件：镜像端认不出发起方，会给它也发一份应答，它应当忽略。
+  const pad = computer('pad', 'Pad', bus)
   book.start()
   mini.start()
+  pad.start()
   await settle()
 
   const r = await book.act('pair', 'pair', { values: { host: 'mini', level: 'projects', projects: '/Users/me/app\n /Users/me/web ', exec: true } })
@@ -164,6 +177,10 @@ test('配对经 remote.stream 自动完成，镜像端建立隧道并自检', as
   assert.equal(row.badges[0].text, '已连接')
   const bookHome = await book.data('home')
   assert.ok(bookHome.rows.some(r => r.id === 'pairing' && r.badges[0].text === '已完成'))
+  assert.ok(home.rows.some(r => r.id === 'inbound' && r.badges[0].text === '已完成'))
+  assert.equal(mini.helper.peers.length, 1)
+  assert.equal(peer.hostId, 'book')
+  assert.deepEqual([pad.helper.peers.length, pad.storage.pairing ?? null], [0, null])
 })
 
 test('对方没装插件时配对显示失败原因', async () => {

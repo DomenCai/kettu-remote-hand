@@ -34,21 +34,26 @@ export function plist() {
 `
 }
 
-function launchAgent() {
-  const dir = path.join(os.homedir(), 'Library/LaunchAgents')
-  const file = path.join(dir, label + '.plist')
+const agentDir = path.join(os.homedir(), 'Library/LaunchAgents')
+const agentFile = path.join(agentDir, label + '.plist')
+
+async function launchAgent() {
   const domain = 'gui/' + process.getuid()
   const target = domain + '/' + label
   const run = (...args) => spawnSync('launchctl', args).status === 0
-  fs.mkdirSync(dir, { recursive: true })
-  const changed = !fs.existsSync(file) || fs.readFileSync(file, 'utf8') !== plist()
+  fs.mkdirSync(agentDir, { recursive: true })
+  const changed = !fs.existsSync(agentFile) || fs.readFileSync(agentFile, 'utf8') !== plist()
   const loaded = run('print', target)
   if (changed) {
-    fs.writeFileSync(file + '.tmp', plist(), { mode: 0o600 })
-    fs.renameSync(file + '.tmp', file)
-    if (loaded) check(run('bootout', target), '无法卸载原有 LaunchAgent')
+    fs.writeFileSync(agentFile + '.tmp', plist(), { mode: 0o600 })
+    fs.renameSync(agentFile + '.tmp', agentFile)
+    if (loaded) {
+      check(run('bootout', target), '无法卸载原有 LaunchAgent')
+      // bootout 是异步的：服务还没卸干净就 bootstrap，launchctl 会报 I/O 错误。
+      for (let i = 0; i < 100 && run('print', target); i++) await delay(100)
+    }
   }
-  if (changed || !loaded) check(run('bootstrap', domain, file), '无法注册 LaunchAgent')
+  if (changed || !loaded) check(run('bootstrap', domain, agentFile), '无法注册 LaunchAgent')
   check(run('kickstart', target), '无法启动 LaunchAgent')
 }
 
@@ -68,12 +73,21 @@ export async function setup(reset = false) {
         fs.closeSync(fd)
       }
     }
-  } else launchAgent()
+  } else await launchAgent()
   for (let i = 0; i < 150; i++) {
     if (await ready()) return control('setup', { reset })
     await delay(100)
   }
   check(false, '助手启动失败，请检查 ' + log, 'offline')
+}
+
+// MCP 启动时调用：助手没在跑，或 LaunchAgent 指向的不是本版本的脚本（插件升级后版本目录会变），就自动安装或修复。
+// 只比对脚本路径，不比 node 路径：Kettu 和终端找到的 node 可能不同，比整份 plist 会让两边来回改写、反复重启助手。
+export async function repair() {
+  if (process.env.REMOTE_HAND_NO_LAUNCHD === '1' || process.platform !== 'darwin') return
+  const current = fs.existsSync(agentFile) && fs.readFileSync(agentFile, 'utf8').includes('<string>' + escape(cli) + '</string>')
+  if (current && await ready()) return
+  await setup()
 }
 
 export const fields = {
@@ -83,8 +97,10 @@ export const fields = {
   cancel: ['job'], jobs: []
 }
 
-export function invoke(tool, args) {
+export async function invoke(tool, args, repairing) {
   check(Object.hasOwn(fields, tool) && object(args) && Object.keys(args).every(key => fields[tool].includes(key)),
     '工具名或参数无效')
-  return tool === 'setup' ? setup() : control('tool', { tool, args })
+  if (tool === 'setup') return setup()
+  await repairing
+  return control('tool', { tool, args })
 }

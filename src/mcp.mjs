@@ -1,6 +1,6 @@
 import { createInterface } from 'node:readline'
 import { version } from './state.mjs'
-import { fields, invoke } from './setup.mjs'
+import { fields, invoke, repair } from './setup.mjs'
 
 const descriptions = {
   setup: '安装或修复本机助手，打开十分钟面板认领窗口。',
@@ -37,6 +37,8 @@ const tools = Object.entries(fields).map(([op, keys]) => ({
     required: required[op] ?? [], additionalProperties: false
   }
 }))
+// 启动即在后台检查并修复本机助手，不阻塞握手；工具调用会先等它结束。
+const repairing = repair().catch(error => { process.stderr.write('remote-hand: 自动修复本机助手失败：' + error.message + '\n') })
 const versions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
 
 async function respond({ method, params }) {
@@ -49,7 +51,7 @@ async function respond({ method, params }) {
   if (method !== 'tools/call') throw { code: -32601, message: 'Method not found' }
   if (!tools.some(t => t.name === params?.name)) throw { code: -32602, message: 'Unknown tool' }
   try {
-    const data = await invoke(params.name.slice(5), params.arguments ?? {})
+    const data = await invoke(params.name.slice(5), params.arguments ?? {}, repairing)
     if (params.name === 'hand_view') return { content: [data] }
     return { content: [{ type: 'text', text: JSON.stringify(data) }] }
   } catch (e) {

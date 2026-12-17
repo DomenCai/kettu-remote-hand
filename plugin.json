@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "kettu-remote-hand",
   "displayName": "Remote Hand",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "在另一台已配对电脑上用本地镜像改项目，自动与源电脑同步，测试、构建和 Git 回源电脑执行。",
   "extensions": {
     "sh.kettu": {
@@ -27,12 +27,13 @@
           "type": "url",
           "required": true,
           "title": "本机助手地址",
-          "description": "填 http://127.0.0.1:43813 并保存。首次使用前在任意会话让 agent 调用 hand_setup 安装本机助手，它也可以用 change_settings 帮你保存这一项。"
+          "description": "填 http://127.0.0.1:43813 并保存，只能手动保存。本机助手的安装方法见「远程助手」面板的「安装本机助手」。"
         }
       ],
       "views": [
         { "id": "home", "kind": "list", "title": { "en": "Remote Hand", "zh-CN": "远程助手" }, "pane": true },
         { "id": "overview", "kind": "list", "title": { "en": "Status", "zh-CN": "状态" }, "page": true },
+        { "id": "install", "kind": "detail", "title": { "en": "Install the local assistant", "zh-CN": "安装本机助手" } },
         { "id": "pair", "kind": "form", "title": { "en": "Pair a computer", "zh-CN": "配对电脑" } },
         { "id": "peer", "kind": "detail", "title": { "en": "Computer", "zh-CN": "电脑详情" } },
         { "id": "grant", "kind": "form", "title": { "en": "Access", "zh-CN": "修改授权" } },

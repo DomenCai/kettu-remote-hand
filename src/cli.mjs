@@ -58,7 +58,7 @@ async function serve() {
       state.save()
       const apiUrl = 'http://' + host + ':' + panelPort
       return { device: state.device, status: 'running', apiUrl,
-        next: '用 Kettu 的 change_settings 把本插件设置 apiUrl 保存为 ' + apiUrl + '，然后打开「远程助手」面板' }
+        next: '请用户在插件设置里手动保存本机助手地址 ' + apiUrl + '（change_settings 改不了），10 分钟内在「远程助手」面板点「检查本机助手」' }
     }
     check(op === 'tool' && object(args?.args))
     return mirrors.tool(args.tool, args.args, cwd)

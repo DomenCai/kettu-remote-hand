@@ -12,6 +12,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve))
 export const settle = async () => { for (let i = 0; i < 20; i++) await tick() }
 
 // 假 Kettu 宿主：一台电脑上的插件脚本。bus 把 remote.stream 投递给同名主机。
+// 与真实 Kettu 一致：remote.message 的 fromHostId 是发送方的设备 id（'device-' + 主机 id），不是它的主机 id。
 // helper 提供 fetch(url, init) → {status, body}；forward(hostId, remotePort) 决定隧道的本机端口。
 export function computer(hostId, name, bus, { apiUrl = 'http://127.0.0.1:43813', helper, forward } = {}) {
   const pc = {
@@ -50,7 +51,7 @@ export function computer(hostId, name, bus, { apiUrl = 'http://127.0.0.1:43813',
           const to = bus.get(key.hostId)
           if (!to || to.offline) throw new Error('host offline')
           assert.ok(JSON.stringify(key.payload).length < 256 * 1024)
-          setImmediate(() => to.handlers['remote.message']({ fromHostId: hostId, channel: key.channel, payload: structuredClone(key.payload) }))
+          setImmediate(() => to.handlers['remote.message']({ fromHostId: 'device-' + hostId, channel: key.channel, payload: structuredClone(key.payload) }))
           return null
         }
         default: throw new Error('unexpected call ' + name)
