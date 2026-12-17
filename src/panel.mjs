@@ -67,7 +67,7 @@ export function panel(state, mirrors) {
         return { ...peer.check, level: null }
       }
     }
-    check(['mirrorCreate', 'mirror', 'syncLog', 'fileDiff', 'sessionChanges', 'pushPatches', 'sync', 'syncPath', 'autoSync', 'jobs', 'job', 'cancel'].includes(op), '未知操作')
+    check(['mirrorCreate', 'mirror', 'syncLog', 'fileDiff', 'sessionChanges', 'sessionDiff', 'pushPatches', 'sync', 'syncPath', 'autoSync', 'jobs', 'job', 'cancel'].includes(op), '未知操作')
     return mirrors.panel(msg)
   }
 

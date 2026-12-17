@@ -12,6 +12,93 @@ const blob = (m, entry) => path.join(dir(m), entry.hash)
 const patchFile = (m, id) => path.join(dir(m), 'patches', id + '.json')
 export const details = m => loadJSON(index(m))
 export const patches = (m, id) => fs.existsSync(patchFile(m, id)) ? loadJSON(patchFile(m, id)) : {}
+// 按会话记下每个文件「第一次推送前」和「最后一次推送后」的内容，看这次对话的净变化。
+const sessionFile = (m, id) => path.join(dir(m), 'sessions', encodeURIComponent(id) + '.json')
+const keptBlob = (m, hash) => path.join(dir(m), 'kept', hash)
+const lines = bytes => { const t = bytes.toString(); return t ? t.replace(/\n$/, '').split('\n') : [] }
+
+function keep(m, entry, bytes) {
+  if (entry?.type !== 'text') return null
+  if (!fs.existsSync(keptBlob(m, entry.hash))) {
+    fs.mkdirSync(path.dirname(keptBlob(m, entry.hash)), { recursive: true, mode: 0o700 })
+    fs.writeFileSync(keptBlob(m, entry.hash), bytes, { mode: 0o600 })
+  }
+  return entry.hash
+}
+
+// 只算本工具发起的普通推送；冲突处理写回的内容不计入净变化。
+function rememberSession(m, id, pushes) {
+  const file = sessionFile(m, id)
+  const record = fs.existsSync(file) ? loadJSON(file) : { files: {} }
+  for (const { path: name, prior, next, bytes } of pushes) {
+    if (!(name in record.files)) {
+      record.files[name] = { before: keep(m, prior, prior?.type === 'text' ? fs.readFileSync(blob(m, prior)) : null) }
+    }
+    record.files[name].after = keep(m, next, bytes)
+  }
+  record.at = Date.now()
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
+  saveJSON(file, record)
+  // 只留最近 100 个会话，删掉不再被引用的内容。
+  const all = fs.readdirSync(path.dirname(file)).map(n => path.join(path.dirname(file), n))
+    .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs)
+  for (const old of all.slice(100)) fs.rmSync(old, { force: true })
+  const used = new Set(all.slice(0, 100).flatMap(f => Object.values(loadJSON(f).files).flatMap(x => [x.before, x.after])))
+  const kept = path.dirname(keptBlob(m, 'x'))
+  if (fs.existsSync(kept)) for (const hash of fs.readdirSync(kept)) if (!used.has(hash)) fs.rmSync(keptBlob(m, hash), { force: true })
+}
+
+// 把 git diff 的输出整理成给人看的样子：去掉文件头，@@ 行只留「第 N 行」，不显示「文件末尾无换行」。
+export function pretty(raw) {
+  let add = 0, del = 0, hunk = false
+  const out = []
+  for (const line of String(raw).split('\n')) {
+    const h = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line)
+    if (h) {
+      hunk = true
+      out.push('@@ 第 ' + (h[3] === '0' ? h[1] : h[2]) + ' 行 @@')
+      continue
+    }
+    if (!hunk) {
+      if (line.startsWith('mode ') || line === '非文本文件') out.push(line)
+      continue
+    }
+    if (line.startsWith('\\')) continue
+    if (line.startsWith('+')) add++
+    else if (line.startsWith('-')) del++
+    out.push(line)
+  }
+  return { add, del, text: out.join('\n').replace(/\n+$/, '') }
+}
+
+export function sessionDiff(m, id) {
+  const file = sessionFile(m, id)
+  const record = fs.existsSync(file) ? loadJSON(file) : { files: {} }
+  const read = hash => fs.readFileSync(keptBlob(m, hash))
+  const files = Object.entries(record.files).sort(([a], [b]) => a.localeCompare(b)).map(([name, { before, after }]) => {
+    if (before === after) return { path: name, kind: 'unchanged', add: 0, del: 0, text: '' }
+    if (!before && !after) return { path: name, kind: 'unchanged', add: 0, del: 0, text: '' }
+    if (!before) {
+      const all = lines(read(after))
+      return { path: name, kind: 'added', add: all.length, del: 0, more: Math.max(0, all.length - 80),
+        text: all.slice(0, 80).map(l => '+' + l).join('\n') }
+    }
+    if (!after) return { path: name, kind: 'deleted', add: 0, del: lines(read(before)).length, text: '' }
+    const result = spawnSync('git', ['diff', '--no-index', '--no-ext-diff', '--no-color', '-U1', '--',
+      keptBlob(m, before), keptBlob(m, after)], { encoding: 'utf8', maxBuffer: 48 << 20, cwd: home })
+    check([0, 1].includes(result.status), '无法生成差异', 'internal')
+    const p = pretty(result.stdout)
+    return { path: name, kind: 'modified', ...p, text: p.text.slice(0, 15000) }
+  })
+  const pushes = details(m).log.filter(e => e.session === id && e.pushed?.length)
+    .map(e => ({ at: e.at, trigger: e.trigger, pushed: e.pushed })).slice(0, 50)
+  let budget = 200000
+  for (const f of files) {
+    budget -= f.text.length
+    if (budget < 0) f.text = null
+  }
+  return { files, pushes }
+}
 
 // 镜像目录的身份：目录被移走后在原处重建，设备号或 inode 会变。
 export const dirId = root => { const s = fs.statSync(root); return s.dev + ':' + s.ino }
@@ -162,6 +249,7 @@ export async function sync(m, call, save, { trigger, direction, paths, resolutio
   const entry = { id: randomUUID(), at: Date.now(), trigger, direction, session: session ?? m.session ?? null,
     ok: false, error: null, pushed: [], pulled: [], conflicts: [], notWritten: [] }
   const pushedPatches = {}
+  const sessionPushes = []
   let patchBudget = 100000
   function advance(name, next, bytes) {
     if (next?.type === 'text' && !fs.existsSync(blob(m, next)))
@@ -203,15 +291,16 @@ export async function sync(m, call, save, { trigger, direction, paths, resolutio
       }
       const pushes = selected.filter(r => r.state === 'push' && direction !== 'pull')
       for (const batch of batches(pushes, 'local')) {
-        const files = batch.map(r => ({ ...r, next: r.local, bytes: content(m.root, r.path, r.local) }))
+        const files = batch.map(r => ({ ...r, prior: base.get(r.path), next: r.local, bytes: content(m.root, r.path, r.local) }))
         // 推送前源电脑上的内容就是基线（state 为 push 时源电脑没改过），补丁 = 基线 → 推送的内容。
         for (const f of files) {
           if (patchBudget <= 0) break
-          const text = patch(m, f.path, '推送后', base.get(f.path), f.next, f.bytes, '推送前').slice(0, 20000)
+          const text = patch(m, f.path, '推送后', f.prior, f.next, f.bytes, '推送前', 1).slice(0, 20000)
           pushedPatches[f.path] = text
           patchBudget -= text.length
         }
         await upload(call, files, f => {
+          if (entry.session) sessionPushes.push({ path: f.path, prior: f.prior, next: f.next, bytes: f.bytes })
           advance(f.path, f.next, f.bytes)
           entry.pushed.push(f.path)
         })
@@ -238,6 +327,14 @@ export async function sync(m, call, save, { trigger, direction, paths, resolutio
     fs.mkdirSync(path.dirname(patchFile(m, entry.id)), { recursive: true, mode: 0o700 })
     saveJSON(patchFile(m, entry.id), kept)
   }
+  // 基线里旧内容在本次末尾才删，先把会话需要的推送前内容留下来。
+  if (sessionPushes.length) {
+    try {
+      rememberSession(m, entry.session, sessionPushes)
+    } catch (e) {
+      console.error('session record failed', e.message)
+    }
+  }
   data.log.unshift(entry)
   for (const old of data.log.splice(500)) fs.rmSync(patchFile(m, old.id), { force: true })
   const current = new Set([...base.values()].map(f => f.hash))
@@ -252,11 +349,11 @@ export async function sync(m, call, save, { trigger, direction, paths, resolutio
   return entry
 }
 
-function patch(m, name, label, base, next, bytes, from = '基线') {
+function patch(m, name, label, base, next, bytes, from = '基线', context = 3) {
   const header = '--- ' + from + '/' + name + '\n+++ ' + label + '/' + name + '\n'
   if (same(base, next)) return header
   if ([base, next].some(f => f && f.type !== 'text')) return header + '非文本文件\n'
-  const result = spawnSync('git', ['diff', '--no-index', '--no-ext-diff', '--no-color', '--',
+  const result = spawnSync('git', ['diff', '--no-index', '--no-ext-diff', '--no-color', '-U' + context, '--',
     base ? blob(m, base) : '/dev/null', '-'], { input: bytes ?? Buffer.alloc(0), encoding: 'utf8',
     maxBuffer: 48 << 20, cwd: home })
   check([0, 1].includes(result.status), '无法生成差异', 'internal')

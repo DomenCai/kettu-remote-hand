@@ -1,6 +1,6 @@
 // Remote Hand 面板脚本：认领本机助手、维护到源电脑的隧道、转交配对消息、
 // 按会话事件触发同步，并只读展示配对、镜像、同步日志和命令。接口见 README「面板接口」。
-const version = '0.5.4'
+const version = '0.5.5'
 const channel = 'remote-hand'
 const recheck = 60000
 const pairTtl = 600000
@@ -484,7 +484,7 @@ async function home() {
     rows.push({
       id: 'mirror.' + m.id, title: base(m.handRoot) + ' ← ' + nameOf(peer), icon: 'folder',
       subtitle: m.root, mono: true, badges, end: m.lastSync ? ago(m.lastSync.at) : '未同步',
-      actions: [link('mirror', '查看', { mirror: m.id }), link('sessions', '会话改动', { mirror: m.id })]
+      actions: [link('sessions', '会话改动', { mirror: m.id }), link('mirror', '查看', { mirror: m.id })]
     })
   }
   for (const j of o.jobs) {
@@ -551,7 +551,7 @@ function nextStep(o, p, used) {
   }
   return {
     title: '在镜像项目里开会话', badge: '用法',
-    text: '用任意 agent 直接提需求。会话开始和发消息时自动拉取，每轮结束自动写回源电脑；测试、构建、Git 由 agent 回源电脑执行。'
+    text: '用任意 agent 直接提需求。会话开始和发消息时自动拉取，每轮结束自动写回源电脑；测试、构建、Git 由 agent 回源电脑执行。这次对话改了什么，看镜像的「会话改动」。'
   }
 }
 
@@ -687,7 +687,7 @@ async function mirrorView({ mirror: id }) {
   const c = m.counts ?? {}
   const last = m.lastSync
   const lines = changes.slice(0, 30).map(x => '- ' + (changeStates[x.state] ?? x.state) + (x.reason ? '（' + (reasons[x.reason] ?? x.reason) + '）' : '') + '：`' + x.path + '`')
-  if (changes.length > 30) lines.push('- …另有 ' + (changes.length - 30) + ' 项，见「文件变化」')
+  if (changes.length > 30) lines.push('- …另有 ' + (changes.length - 30) + ' 项，见「待同步」')
   return {
     title: base(m.handRoot), icon: 'folder',
     subtitle: '源电脑 ' + nameOf(peer),
@@ -708,10 +708,10 @@ async function mirrorView({ mirror: id }) {
       '```text\n' + m.root + '\n```'
     ].join('\n\n'),
     actions: [
-      button('sync', '立即同步', { icon: 'reload', primary: true }),
+      link('sessions', '会话改动', { mirror: m.id }, { icon: 'comment', primary: true }),
+      button('sync', '立即同步', { icon: 'reload' }),
       button('autoSync', m.autoSync ? '暂停自动同步' : '恢复自动同步'),
-      link('sessions', '会话改动', { mirror: m.id }, { icon: 'comment' }),
-      link('changes', '文件变化', { mirror: m.id }, { icon: 'list' }),
+      link('changes', '待同步', { mirror: m.id }, { icon: 'list' }),
       link('log', '同步日志', { mirror: m.id }, { icon: 'clock' }),
       link('jobs', '命令记录', { mirror: m.id }, { icon: 'play' })
     ]
@@ -730,14 +730,14 @@ async function changesView({ mirror: id }) {
       ].filter(Boolean),
       actions: [link('diff', '查看差异', { mirror: id, index: String(i) })]
     })),
-    empty: { title: '镜像与源电脑一致' },
+    empty: { title: '没有待同步的文件', description: '已经写回源电脑的改动，在镜像的「会话改动」里看。' },
     actions: [button('refresh', '刷新', { icon: 'reload' })]
   }
 }
 
 async function diffView({ mirror: id, index }) {
   const change = memo.get('changes.' + id)?.[Number(index)]
-  need(change, '列表已过期，请返回文件变化重新打开。')
+  need(change, '列表已过期，请返回「待同步」重新打开。')
   const d = await api('fileDiff', { mirror: id, path: change.path })
   return {
     title: base(d.path), subtitle: d.path, icon: 'file',
@@ -771,51 +771,70 @@ async function sessionTitles() {
   return new Map(sessions.map(x => [x.id, x.title]))
 }
 
-// 推送补丁拼成 Markdown：每个文件一个 diff 代码块；超过 Kettu 正文上限就截断并说明。
-function patchBody(entries, limit = 18000) {
+const changeKinds = { added: '新增', modified: '修改', deleted: '删除', unchanged: '改回原样' }
+const lineCounts = f => [f.add ? '+' + f.add : '', f.del ? '−' + f.del : ''].filter(Boolean).join(' ') || '—'
+const code = p => '`' + String(p).replaceAll('`', "'").replaceAll('|', '\\|') + '`'
+
+// 改动的总表：每个文件一行，变化类型和增删行数。
+function fileTable(files) {
+  return '| 文件 | 变化 | 行数 |\n|---|---|---|\n' +
+    files.map(f => '| ' + code(f.path) + ' | ' + (changeKinds[f.kind] ?? '修改') + ' | ' + lineCounts(f) + ' |').join('\n')
+}
+
+// 每个文件一段差异：新增最多 80 行，删除只写行数；超过 Kettu 正文上限就停下并说明。
+function fileDiffs(files, limit) {
   const parts = []
   let used = 0
-  for (const e of entries) {
-    const head = '### ' + ago(e.at) + ' · ' + (triggers[e.trigger] ?? e.trigger) + ' · 推送 ' + e.pushed.length + ' 个文件'
-    parts.push(head)
-    used += head.length
-    for (const p of e.pushed) {
-      const block = e.patches[p] ? fence(e.patches[p]) : '`' + p + '`：没有记录差异（0.5.4 以前的推送不记录）'
-      if (used + block.length > limit) {
-        parts.push('_更多差异超过页面上限，没有显示。_')
-        return parts.join('\n\n')
-      }
-      parts.push(block)
-      used += block.length
+  for (const [i, f] of files.entries()) {
+    let block
+    if (f.kind === 'deleted') block = '删除了 ' + f.del + ' 行。'
+    else if (f.kind === 'unchanged') block = '这次对话最后改回了原样。'
+    else if (f.text === null) block = '差异太长，没有显示。'
+    else if (!f.text) block = '没有记录差异（0.5.4 以前的推送不记录）。'
+    else block = fence(f.text) + (f.more ? '\n\n还有 ' + f.more + ' 行未显示。' : '')
+    const section = '#### ' + code(f.path) + ' · ' + (changeKinds[f.kind] ?? '修改') + ' · ' + lineCounts(f) + '\n\n' + block
+    if (used + section.length > limit) {
+      parts.push('_还有 ' + (files.length - i) + ' 个文件的差异超过页面上限，没有显示。_')
+      break
     }
+    parts.push(section)
+    used += section.length
   }
   return parts.join('\n\n')
 }
 
 async function entryView({ mirror: id, entry, session }) {
   if (session) {
-    // 这次对话里 brain 推送到源电脑的全部改动，最近的推送在前。
-    const { entries, more } = await api('pushPatches', { mirror: id, session })
-    const files = [...new Set(entries.flatMap(e => e.pushed))]
+    // 这次对话的净变化：每个文件「第一次推送前 → 最后一次推送后」，再列推送记录。
+    const { files, pushes } = await api('sessionDiff', { mirror: id, session })
     const title = (await sessionTitles()).get(session)
+    const add = files.reduce((n, f) => n + f.add, 0)
+    const del = files.reduce((n, f) => n + f.del, 0)
+    const log = pushes.length ? '**推送记录**\n\n' + pushes.map(p =>
+      '- ' + ago(p.at) + ' · ' + (triggers[p.trigger] ?? p.trigger) + ' · ' + p.pushed.slice(0, 5).map(code).join('、') +
+      (p.pushed.length > 5 ? ' 等 ' + p.pushed.length + ' 个' : '')).join('\n') : ''
+    const head = files.length ? fileTable(files)
+      : pushes.length ? '这个会话的推送发生在 0.5.5 之前，没有记录净变化；每次推送的差异可在「同步日志」里看。'
+      : '这个会话还没有推送过改动。'
     return {
-      title: title || '会话 ' + short(session), subtitle: '这次对话推送到源电脑的改动', icon: 'comment',
-      fields: [field('推送次数', entries.length + (more ? '+' : '')), field('文件', files.length ? files.slice(0, 30).join('\n') : '无')],
-      body: (entries.length ? patchBody(entries) : '这个会话还没有推送过改动。') + (more ? '\n\n_更早的推送没有显示。_' : '')
+      title: title || '会话 ' + short(session), icon: 'comment',
+      subtitle: '改了 ' + files.length + ' 个文件 · ' + lineCounts({ add, del }) + (pushes.length ? ' · 最近推送 ' + ago(pushes[0].at) : ''),
+      body: [head, fileDiffs(files, 19000 - head.length - log.length), log].filter(Boolean).join('\n\n')
     }
   }
   const e = memo.get('entry.' + id + '.' + entry)
   need(e, '记录已过期，请返回同步日志重新打开。')
-  const section = (title, list) => list.length ? '**' + title + '**\n\n' + list.map(p => '- `' + p + '`').join('\n') : ''
-  const pushed = e.pushed.length ? (await api('pushPatches', { mirror: id, entry: e.id }).catch(() => ({ entries: [] }))).entries : []
-  const body = [section('推送到源电脑', e.pushed), section('拉到镜像', e.pulled), section('冲突', e.conflicts), section('不写回', e.notWritten)]
+  const section = (title, list) => list.length ? '**' + title + '**\n\n' + list.map(p => '- ' + code(p)).join('\n') : ''
+  const files = e.pushed.length ? (await api('pushPatches', { mirror: id, entry: e.id }).catch(() => ({ files: [] }))).files : []
+  const pushed = files.length ? '**推送到源电脑**\n\n' + fileTable(files) : section('推送到源电脑', e.pushed)
+  const body = [pushed, section('拉到镜像', e.pulled), section('冲突', e.conflicts), section('不写回', e.notWritten)]
     .filter(Boolean).join('\n\n') || '这次同步没有文件变化。'
   return {
     title: (triggers[e.trigger] ?? e.trigger) + ' · ' + (directions[e.direction] ?? e.direction),
     subtitle: ago(e.at), icon: 'clock',
     badges: [badge(e.ok ? '成功' : '失败', e.ok ? 'success' : 'danger'), e.truncated && badge('清单已截断', 'warning')].filter(Boolean),
     fields: e.error ? [field('错误', e.error)] : undefined,
-    body: pushed.length ? body + '\n\n' + patchBody(pushed, 18000 - body.length) : body
+    body: files.length ? body + '\n\n' + fileDiffs(files, 19000 - body.length) : body
   }
 }
 

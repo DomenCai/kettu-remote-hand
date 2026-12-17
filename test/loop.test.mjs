@@ -170,16 +170,26 @@ test('会话路径、子目录、关闭自动同步、日志、重启保留状�
   assert.deepEqual(await brain.api('syncPath', { path: path.join(root, 'child'), trigger: 'turn', direction: 'both', session: 's1' }), { queued: true })
   await until(async () => (await panel('mirror')).log[0].trigger === 'turn')
   assert.equal(read(repo, 'a'), 'turn')
-  // 会话改动：轮次结束的推送和 agent 自己发起的推送都归到镜像当前的会话，补丁是推送前 → 推送后。
+  // 会话改动：轮次结束的推送和 agent 自己发起的推送都归到镜像当前的会话。
   write(root, 'b', 'agent\n')
   assert.deepEqual(sync('push').pushed, ['b'])
+  write(root, 'a', 'turn again')
+  write(root, 'b', 'agent\n--- not a header\n')
+  assert.deepEqual(sync('push').pushed.sort(), ['a', 'b'])
   const { sessions } = await panel('sessionChanges')
-  assert.deepEqual(sessions.map(x => [x.session, x.pushes, x.files.sort()]), [['s1', 2, ['a', 'b']]])
-  const { entries } = await panel('pushPatches', { session: 's1' })
-  assert.deepEqual(entries.map(e => e.pushed), [['b'], ['a']])
-  assert.match(entries[0].patches.b, /^--- 推送前\/b\n\+\+\+ 推送后\/b\n@@ .*\n\+agent/)
-  assert.match(entries[1].patches.a, /-session\n\\ No newline at end of file\n\+turn/)
-  assert.deepEqual((await panel('pushPatches', { entry: entries[1].id })).entries.map(e => e.id), [entries[1].id])
+  assert.deepEqual(sessions.map(x => [x.session, x.pushes, x.files.sort()]), [['s1', 3, ['a', 'b']]])
+  // 净变化：每个文件「会话里第一次推送前 → 最后一次推送后」，中间推了几次不重复显示。
+  let net = await panel('sessionDiff', { session: 's1' })
+  assert.deepEqual(net.files.map(f => [f.path, f.kind, f.add, f.del]), [['a', 'modified', 1, 1], ['b', 'added', 2, 0]])
+  assert.equal(net.files[0].text, '@@ 第 1 行 @@\n-session\n+turn again')
+  assert.equal(net.files[1].text, '+agent\n+--- not a header')
+  assert.equal(net.pushes.length, 3)
+  write(root, 'a', 'session')
+  sync('push')
+  net = await panel('sessionDiff', { session: 's1' })
+  assert.deepEqual(net.files[0], { path: 'a', kind: 'unchanged', add: 0, del: 0, text: '' }, '改回原样')
+  const { files } = await panel('pushPatches', { entry: (await panel('syncLog')).entries.find(e => e.pushed.includes('b') && e.pushed.length === 1).id })
+  assert.deepEqual(files, [{ path: 'b', add: 1, del: 0, text: '@@ 第 1 行 @@\n+agent' }])
   const log = (await panel('syncLog')).entries
   assert.deepEqual((await panel('syncLog', { before: log[0].id })).entries, log.slice(1))
   for (const s of [hand, brain]) {
@@ -295,7 +305,7 @@ test('按版本号在插件目录旁边找到新版本，找不到时报原因',
   s.setup()
   await s.claim()
   await s.api('upgrade', { version: '9.9.9' }, 'not_found')
-  assert.deepEqual(await s.api('upgrade', { version: '0.5.4' }), { started: false })
+  assert.deepEqual(await s.api('upgrade', { version: '0.5.5' }), { started: false })
 })
 
 test('禁用 launchd 时 setup 独立拉起后台助手并可重复调用', async t => {

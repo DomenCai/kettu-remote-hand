@@ -5,7 +5,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { setImmediate as yieldTurn, setTimeout as delay } from 'node:timers/promises'
 import { allowed } from './files.mjs'
 import { check, inside, size } from './state.mjs'
-import { details, diff, dirId, initialize, patches, status, sync, validateSync } from './sync.mjs'
+import { details, diff, dirId, initialize, patches, pretty, sessionDiff, status, sync, validateSync } from './sync.mjs'
 import { remote } from './wire.mjs'
 
 function create(peer, { handRoot, name = path.basename(handRoot) }) {
@@ -164,20 +164,17 @@ export function brain(state) {
       }
       return { sessions: [...sessions.values()].slice(0, 100).map(s => ({ ...s, files: [...s.files].slice(0, 200) })) }
     }
+    if (op === 'sessionDiff') {
+      check(typeof msg.session === 'string' && msg.session.length <= 128, '会话 ID 无效')
+      return sessionDiff(m, msg.session)
+    }
     if (op === 'pushPatches') {
-      // 一个会话（session）或一次同步（entry）推送的补丁，最近的在前，总量限 200 KB。
-      check(typeof msg.session === 'string' || typeof msg.entry === 'string', '请指定会话或同步记录')
-      const list = details(m).log.filter(e => e.pushed?.length && (msg.session ? e.session === msg.session : e.id === msg.entry))
-      let budget = 200000
-      const entries = []
-      for (const e of list) {
-        const files = patches(m, e.id)
-        const used = size(files)
-        if (entries.length && used > budget) break
-        budget -= used
-        entries.push({ id: e.id, at: e.at, trigger: e.trigger, pushed: e.pushed, patches: files })
-      }
-      return { entries, more: entries.length < list.length }
+      // 一次同步推送的补丁，整理成给人看的格式。
+      check(typeof msg.entry === 'string', '请指定同步记录')
+      const e = details(m).log.find(x => x.id === msg.entry)
+      check(e, '找不到同步记录', 'not_found')
+      const files = Object.entries(patches(m, e.id)).map(([path, raw]) => ({ path, ...pretty(raw) }))
+      return { files }
     }
     if (op === 'jobs') return jobs(m, { op })
     if (op === 'job' || op === 'cancel') {

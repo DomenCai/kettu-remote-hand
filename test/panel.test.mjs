@@ -11,7 +11,7 @@ function assistant(device) {
       a.ops.push(op === 'claim' ? { op } : body)
       const peer = id => a.peers.find(p => p.id === id)
       switch (op) {
-        case 'overview': return { value: { version: a.version ?? '0.5.4', device: a.device, peers: a.peers, mirrors: a.mirrors, jobs: a.jobs } }
+        case 'overview': return { value: { version: a.version ?? '0.5.5', device: a.device, peers: a.peers, mirrors: a.mirrors, jobs: a.jobs } }
         case 'pairStart':
           if (a.peers.some(p => p.hostId === body.hostId)) return { error: 'already paired', code: 'invalid' }
           a.pending = body
@@ -32,9 +32,13 @@ function assistant(device) {
         }
         case 'tunnel': peer(body.peer).tunnelPort = body.localPort; return { value: {} }
         case 'sessionChanges': return { value: { sessions: [{ session: 's1', first: 1, last: 2, pushes: 2, files: ['lib/a.dart', 'README.md'] }] } }
-        case 'pushPatches': return { value: { more: false, entries: [
-          { id: 'e9', at: 2, trigger: 'turn', pushed: ['lib/a.dart'], patches: { 'lib/a.dart': '--- 推送前/lib/a.dart\n+++ 推送后/lib/a.dart\n@@ -1 +1 @@\n-a\n+b\n' } },
-          { id: 'e8', at: 1, trigger: 'agent', pushed: ['README.md'], patches: {} }].filter(e => body.session || e.id === body.entry) } }
+        case 'sessionDiff': return { value: {
+          files: [
+            { path: 'README.md', kind: 'modified', add: 0, del: 1, text: '@@ 第 140 行 @@\n 激活\n-<!-- remote hand test -->' },
+            { path: 'lib/new.dart', kind: 'added', add: 90, del: 0, more: 10, text: '+void main() {}' },
+            { path: 'old.txt', kind: 'deleted', add: 0, del: 12, text: '' }],
+          pushes: [{ at: 2, trigger: 'turn', pushed: ['README.md', 'lib/new.dart'] }, { at: 1, trigger: 'agent', pushed: ['old.txt'] }] } }
+        case 'pushPatches': return { value: { files: [{ path: 'lib/a.dart', add: 1, del: 1, text: '@@ 第 1 行 @@\n-a\n+b' }] } }
         case 'upgrade': return a.upgradeFails ? { error: '未知操作', code: 'invalid' } : { value: { started: true } }
         case 'knownProjects': a.known = body.roots; return { value: { known: body.roots } }
         case 'peerProjects': return { value: { projects: [], ...peer(body.peer).received, known: a.peerKnown ?? [] } }
@@ -123,7 +127,7 @@ test('认领窗口关闭或助手未运行时给出设置提示', async () => {
   // 安装页：发给 agent 的一段话和按本版本查找插件目录的终端命令，都放在带复制按钮的代码块里。
   const install = await pc.data('install')
   assert.match(install.body, /```text\n[^`]*hand_setup[^`]*\n```/)
-  assert.match(install.body, /```sh\n\(ls -td [^`]*"version": "0\.5\.4"[^`]*src\/cli\.mjs" setup[^`]*\)\n```/)
+  assert.match(install.body, /```sh\n\(ls -td [^`]*"version": "0\.5\.5"[^`]*src\/cli\.mjs" setup[^`]*\)\n```/)
   assert.match((await pc.act('install', 'check')).error, /安装本机助手/)
   pc.helperDown = false
   pc.helper.window = true
@@ -143,7 +147,7 @@ test('插件已更新、助手还是旧版时，请助手自己更新；不支�
   pc.start()
   await settle()
   let self = (await pc.data('home')).rows[0]
-  assert.deepEqual(pc.helper.ops.filter(o => o.version), [{ version: '0.5.4' }])
+  assert.deepEqual(pc.helper.ops.filter(o => o.version), [{ version: '0.5.5' }])
   assert.equal(self.badges[0].text, '正在更新')
 
   const old = computer('book', 'Book', new Map())
@@ -348,8 +352,14 @@ test('接手项目、镜像详情、差异、日志和命令视图', async () =>
   assert.match(sessions.rows[0].subtitle, /2 次推送 · 2 个文件/)
   const talk = await mini.data('entry', sessions.rows[0].actions[0].open.params)
   assert.equal(talk.title, '改登录页')
-  assert.match(talk.body, /```diff\n--- 推送前\/lib\/a.dart[\s\S]*\+b\n```/)
-  assert.match(talk.body, /`README.md`：没有记录差异/)
+  assert.equal(talk.subtitle, '改了 3 个文件 · +90 −13 · 最近推送 ' + talk.subtitle.split('最近推送 ')[1])
+  // 先是总表，再是每个文件的净差异，最后是推送记录。
+  assert.match(talk.body, /^\| 文件 \| 变化 \| 行数 \|\n\|---\|---\|---\|\n\| `README.md` \| 修改 \| −1 \|\n\| `lib\/new.dart` \| 新增 \| \+90 \|\n\| `old.txt` \| 删除 \| −12 \|/)
+  assert.match(talk.body, /#### `README.md` · 修改 · −1\n\n```diff\n@@ 第 140 行 @@\n 激活\n-<!-- remote hand test -->\n```/)
+  assert.match(talk.body, /还有 10 行未显示/)
+  assert.match(talk.body, /#### `old.txt` · 删除 · −12\n\n删除了 12 行。/)
+  assert.match(talk.body, /\*\*推送记录\*\*\n\n- .* · 一轮结束 · `README.md`、`lib\/new.dart`\n- .* · agent · `old.txt`$/)
+  assert.ok(!/推送前|推送后|No newline/.test(talk.body))
   assert.ok(detail.actions.some(a => a.open?.view === 'sessions'))
 
   const changes = await mini.data('changes', { mirror: 'm1' })
@@ -363,7 +373,7 @@ test('接手项目、镜像详情、差异、日志和命令视图', async () =>
   assert.ok(log.actions.some(a => a.open?.params.before === 'e9'))
   const entry = await mini.data('entry', log.rows[0].actions[0].open.params)
   assert.match(entry.body, /推送到源电脑/)
-  assert.match(entry.body, /```diff\n--- 推送前\/lib\/a.dart/, '同步记录里也能看到这次推送的差异')
+  assert.match(entry.body, /#### `lib\/a.dart` · 修改 · \+1 −1\n\n```diff\n@@ 第 1 行 @@\n-a\n\+b\n```/, '同步记录里也能看到这次推送的差异')
 
   const jobs = await mini.data('jobs', { mirror: 'm1' })
   const job = await mini.data('job', jobs.rows[0].actions[0].open.params)
