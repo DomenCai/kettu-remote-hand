@@ -8,7 +8,7 @@ const output = path.join(dist, 'remote-hand')
 const entries = [
   'plugin.json', 'mcp.json', 'sh.kettu/main.js', 'skills/remote-hand/SKILL.md',
   ...fs.readdirSync(path.join(root, 'src')).filter(name => name.endsWith('.mjs')).map(name => 'src/' + name),
-  'README.md'
+  'README.md', 'assets/icon.png'
 ]
 fs.mkdirSync(dist, { recursive: true })
 if (!fs.lstatSync(dist).isDirectory()) throw Error('unsafe dist')
