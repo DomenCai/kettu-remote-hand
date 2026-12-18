@@ -1,4 +1,4 @@
-# Kettu Remote Hand 0.5.8
+# Kettu Remote Hand 0.5.9
 
 用另一台电脑上的 Claude、Codex 等账号，改这台电脑上的项目。
 
@@ -122,7 +122,7 @@ npm run bundle                    # 生成 dist/remote-hand/ 独立插件目录
 
 ```json
 {
-  "version": "0.5.8",
+  "version": "0.5.9",
   "device": { "id": "…", "name": "MacMini" },
   "peers": [{
     "id": "<对端设备 id>",

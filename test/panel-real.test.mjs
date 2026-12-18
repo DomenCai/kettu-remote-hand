@@ -102,8 +102,8 @@ test('面板驱动真实助手：认领、配对、隧道、建镜像、每轮�
   })
   await settle()
 
-  // 「本机」一行用 Kettu 里的电脑名，不用主机名。
-  assert.equal((await mini.data('home')).rows[0].title, '本机 · Mini')
+  // 「本机」一行不写主机名：插件拿不到本机在 Kettu 里的名字。
+  assert.equal((await mini.data('home')).rows[0].title, '本机')
 
   // 镜像文件夹被删掉：标为失效，下一步提示移除；移除后助手不再有这条镜像和它的同步数据。
   fs.rmSync(mirror.root, { recursive: true, force: true })

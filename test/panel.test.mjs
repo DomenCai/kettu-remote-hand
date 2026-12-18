@@ -11,7 +11,7 @@ function assistant(device) {
       a.ops.push(op === 'claim' ? { op } : body)
       const peer = id => a.peers.find(p => p.id === id)
       switch (op) {
-        case 'overview': return { value: { version: a.version ?? '0.5.8', device: a.device, peers: a.peers, mirrors: a.mirrors, jobs: a.jobs } }
+        case 'overview': return { value: { version: a.version ?? '0.5.9', device: a.device, peers: a.peers, mirrors: a.mirrors, jobs: a.jobs } }
         case 'pairStart':
           if (a.peers.some(p => p.hostId === body.hostId)) return { error: 'already paired', code: 'invalid' }
           a.pending = body
@@ -102,7 +102,7 @@ test('首次打开自动认领令牌，令牌失效后重新认领一次', async
   assert.match(pc.storage.token, /^[a-f0-9]{64}$/)
   assert.equal(pc.helper.token, pc.storage.token)
   const home = await pc.data('home')
-  assert.equal(home.rows[0].title, '本机 · Mac mini')
+  assert.equal(home.rows[0].title, '本机')
 
   // 本机助手重置了面板令牌并重新打开认领窗口。
   pc.helper.token = null
@@ -131,7 +131,7 @@ test('认领窗口关闭或助手未运行时给出设置提示', async () => {
   // 安装页：同样的一键安装，没有 agent 时用按本版本查找插件目录的终端命令（带复制按钮的代码块）。
   const install = await pc.data('install')
   assert.deepEqual(install.actions.map(a => a.id), ['install', 'check'])
-  assert.match(install.body, /```sh\n\(ls -td [^`]*"version": "0\.5\.8"[^`]*src\/cli\.mjs" setup[^`]*\)\n```/)
+  assert.match(install.body, /```sh\n\(ls -td [^`]*"version": "0\.5\.9"[^`]*src\/cli\.mjs" setup[^`]*\)\n```/)
   assert.match((await pc.act('install', 'check')).error, /安装本机助手/)
   pc.helperDown = false
   pc.helper.window = true
@@ -151,7 +151,7 @@ test('插件已更新、助手还是旧版时，请助手自己更新；不支�
   pc.start()
   await settle()
   let self = (await pc.data('home')).rows[0]
-  assert.deepEqual(pc.helper.ops.filter(o => o.version), [{ version: '0.5.8' }])
+  assert.deepEqual(pc.helper.ops.filter(o => o.version), [{ version: '0.5.9' }])
   assert.equal(self.badges[0].text, '正在更新')
 
   const old = computer('book', 'Book', new Map())

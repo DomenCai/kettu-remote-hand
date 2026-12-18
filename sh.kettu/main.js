@@ -1,6 +1,6 @@
 // Remote Hand 面板脚本：认领本机助手、维护到源电脑的隧道、转交配对消息、
 // 按会话事件触发同步，并只读展示配对、镜像、同步日志和命令。接口见 README「面板接口」。
-const version = '0.5.8'
+const version = '0.5.9'
 const channel = 'remote-hand'
 const recheck = 60000
 const pairTtl = 600000
@@ -250,7 +250,7 @@ async function setInbound(value) {
 }
 
 async function others() {
-  return (await kettu.call('remote.hosts.list')).filter(h => !h.isSelf && h.online)
+  return (await kettu.call('remote.hosts.list')).filter(h => h.online)
 }
 
 const pairId = value => typeof value === 'string' && /^[a-f0-9]{32}$/.test(value)
@@ -411,8 +411,8 @@ async function upgradeHelper(o) {
 }
 
 function selfRow(o, upgrade) {
-  const me = cache.hosts.find(h => h.isSelf)?.name ?? o.device.name
-  const row = { id: 'self', title: '本机 · ' + me, icon: 'settings', subtitle: 'Remote Hand ' + o.version + ' · 设备 ' + short(o.device.id) }
+  // 插件拿不到本机在 Kettu 里的名字（remote.hosts.list 不含本机），主机名又常和 Kettu 名对不上，只写「本机」。
+  const row = { id: 'self', title: '本机', icon: 'settings', subtitle: 'Remote Hand ' + o.version + ' · 设备 ' + short(o.device.id) }
   if (o.version === version) return { ...row, badges: [badge('助手正常', 'success')] }
   if (upgrade === 'started') {
     return { ...row, badges: [badge('正在更新', 'info')], subtitle: '本机助手正在从 ' + o.version + ' 更新到 ' + version + '，几秒后点「刷新」。' }
@@ -569,7 +569,7 @@ function nextStep(o, p, used) {
 async function pairForm() {
   const hosts = await kettu.call('remote.hosts.list')
   const o = await overview()
-  const options = hosts.filter(h => !h.isSelf && !o.peers.some(p => p.hostId === h.id))
+  const options = hosts.filter(h => !o.peers.some(p => p.hostId === h.id))
     .map(h => ({ value: h.id, label: h.name + (h.online ? '' : '（离线）') }))
   need(options.length, '没有可配对的电脑：先在 Kettu 设置里与对方电脑配对，已配对的电脑不会重复列出。')
   return {
@@ -975,7 +975,7 @@ async function operate({ view, action, row, params = {}, values = {} }) {
     const roots = projectLines(values.projects)
     need(level === 'full' || roots.length, '按项目授权至少填写一个项目目录')
     need(roots.every(r => r.startsWith('/')), '项目目录必须是绝对路径')
-    const host = (await kettu.call('remote.hosts.list')).find(h => h.id === hostId && !h.isSelf)
+    const host = (await kettu.call('remote.hosts.list')).find(h => h.id === hostId)
     need(host, '对方电脑不在 Kettu 已配对列表中')
     const args = { hostId, hostName: host.name, level }
     if (level === 'projects') args.projects = roots.map(root => ({ root, exec: values.exec === true }))

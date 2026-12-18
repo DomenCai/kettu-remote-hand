@@ -40,7 +40,8 @@ export function computer(hostId, name, bus, { apiUrl = 'http://127.0.0.1:43813',
         case 'network.fetch':
           if (pc.helperDown) throw new Error('ECONNREFUSED')
           return pc.helper.fetch(key, value)
-        case 'remote.hosts.list': return [...bus.values()].map(o => ({ id: o.hostId, name: o.name, platform: 'darwin', online: !o.offline, isSelf: o === pc }))
+        // 与真实 Kettu 一致：只列已配对的其他电脑，不含本机。
+        case 'remote.hosts.list': return [...bus.values()].filter(o => o !== pc).map(o => ({ id: o.hostId, name: o.name, platform: 'darwin', online: !o.offline }))
         case 'sessions.list': return { sessions: structuredClone(pc.sessions ?? []) }
         case 'sessions.start': (pc.started ??= []).push(key); return { id: 'started-' + pc.started.length, title: key.title ?? null }
         case 'projects.add': {
