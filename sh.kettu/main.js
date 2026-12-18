@@ -1,6 +1,6 @@
 // Remote Hand 面板脚本：认领本机助手、维护到源电脑的隧道、转交配对消息、
 // 按会话事件触发同步，并只读展示配对、镜像、同步日志和命令。接口见 README「面板接口」。
-const version = '0.5.7'
+const version = '0.5.8'
 const channel = 'remote-hand'
 const recheck = 60000
 const pairTtl = 600000
@@ -411,7 +411,8 @@ async function upgradeHelper(o) {
 }
 
 function selfRow(o, upgrade) {
-  const row = { id: 'self', title: '本机 · ' + o.device.name, icon: 'settings', subtitle: 'Remote Hand ' + o.version + ' · 设备 ' + short(o.device.id) }
+  const me = cache.hosts.find(h => h.isSelf)?.name ?? o.device.name
+  const row = { id: 'self', title: '本机 · ' + me, icon: 'settings', subtitle: 'Remote Hand ' + o.version + ' · 设备 ' + short(o.device.id) }
   if (o.version === version) return { ...row, badges: [badge('助手正常', 'success')] }
   if (upgrade === 'started') {
     return { ...row, badges: [badge('正在更新', 'info')], subtitle: '本机助手正在从 ' + o.version + ' 更新到 ' + version + '，几秒后点「刷新」。' }
@@ -480,7 +481,8 @@ async function home() {
   for (const m of o.mirrors) {
     const peer = o.peers.find(p => p.id === m.peer)
     const c = m.counts ?? {}
-    const badges = [badge(mirrorStates[m.state] ?? m.state, m.state === 'ready' ? 'success' : m.state === 'error' ? 'danger' : 'info')]
+    const badges = m.missing ? [badge('目录已删除', 'danger')]
+      : [badge(mirrorStates[m.state] ?? m.state, m.state === 'ready' ? 'success' : m.state === 'error' ? 'danger' : 'info')]
     if (c.conflict) badges.push(badge(c.conflict + ' 个冲突', 'danger'))
     if (c.push) badges.push(badge(c.push + ' 待推送', 'info'))
     if (!m.autoSync) badges.push(badge('自动同步已暂停', 'warning'))
@@ -546,6 +548,10 @@ function nextStep(o, p, used) {
   }
   if (!o.mirrors.length) {
     return { title: '镜像一个项目', text: '点下面的「镜像一个项目」，选择 ' + sources.map(nameOf).join('、') + ' 上的项目，本机会拉取一份文本副本。' }
+  }
+  const lost = o.mirrors.find(m => m.missing)
+  if (lost) {
+    return { title: '移除失效的镜像', badge: '需要处理', text: '镜像文件夹 ' + lost.root + ' 已不存在。打开这个镜像，点「移除镜像」；侧边栏里对应的项目也一并移除。' }
   }
   const fresh = o.mirrors.find(m => m.state !== 'error' && !used.includes(m.id))
   if (fresh) {
@@ -697,7 +703,7 @@ async function mirrorView({ mirror: id }) {
     title: base(m.handRoot), icon: 'folder',
     subtitle: '源电脑 ' + nameOf(peer),
     badges: [
-      badge(mirrorStates[m.state] ?? m.state, m.state === 'ready' ? 'success' : m.state === 'error' ? 'danger' : 'info'),
+      m.missing ? badge('目录已删除', 'danger') : badge(mirrorStates[m.state] ?? m.state, m.state === 'ready' ? 'success' : m.state === 'error' ? 'danger' : 'info'),
       badge(m.autoSync ? '自动同步' : '自动同步已暂停', m.autoSync ? 'neutral' : 'warning')
     ],
     fields: [
@@ -719,7 +725,9 @@ async function mirrorView({ mirror: id }) {
       link('changes', '待同步', { mirror: m.id }, { icon: 'list' }),
       link('log', '同步日志', { mirror: m.id }, { icon: 'clock' }),
       link('jobs', '命令记录', { mirror: m.id }, { icon: 'play' }),
-      button('project', '添加为 Kettu 项目', { icon: 'plus' })
+      button('project', '添加为 Kettu 项目', { icon: 'plus', disabled: !!m.missing }),
+      button('remove', '移除镜像', { icon: 'trash', destructive: true,
+        confirm: '移除后不再同步这个镜像，同步记录和会话改动一并删除。镜像文件夹 ' + m.root + ' 保留，需要时自己删除。' })
     ]
   }
 }
@@ -1041,6 +1049,10 @@ async function operate({ view, action, row, params = {}, values = {} }) {
     return { open: { view: 'mirror', params: { mirror: mirror.id } }, notice: '正在首次拉取。' + project }
   }
   if (view === 'mirror') {
+    if (action === 'remove') {
+      const { root } = await api('mirrorRemove', { mirror: params.mirror })
+      return { open: { view: 'home' }, notice: '已移除镜像。侧边栏里的项目请手动移除' + (root ? '，镜像文件夹 ' + root + ' 如果还在，需要时自己删除' : '') + '。' }
+    }
     if (action === 'project') {
       const { mirror } = await api('mirror', { mirror: params.mirror })
       return { notice: await addProject(mirror.root) }

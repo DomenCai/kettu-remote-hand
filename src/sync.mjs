@@ -6,6 +6,7 @@ import { allowed, content, read, same, scan, textEntry, validateNames, write } f
 import { check, failure, home, loadJSON, saveJSON } from './state.mjs'
 
 const dir = m => path.join(home, m.id)
+export const forget = m => fs.rmSync(dir(m), { recursive: true, force: true })
 const index = m => path.join(dir(m), 'index.json')
 const blob = (m, entry) => path.join(dir(m), entry.hash)
 // 每次从镜像推送的补丁单独存放，日志只记文件名；按会话查看「这次对话 brain 改了什么」时读取。

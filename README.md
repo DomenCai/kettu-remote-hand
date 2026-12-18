@@ -1,4 +1,4 @@
-# Kettu Remote Hand 0.5.7
+# Kettu Remote Hand 0.5.8
 
 用另一台电脑上的 Claude、Codex 等账号，改这台电脑上的项目。
 
@@ -25,6 +25,8 @@ flowchart LR
 
 0.5.x 与 0.4.x 不兼容。它不读取，也不删除旧目录 `~/.kettu-remote-hand`；旧助手停用后可以自行删除该目录。插件升级后不用重装本机助手：打开面板时，本机助手会自己换成新版本（从 0.5.4 起支持）；agent 会话启动时，插件的 MCP 也会自动修复。
 
+卸载插件不会清掉本机助手的数据（`~/.remote-hand` 里的配对和镜像记录），重装后仍然在。不要的配对在电脑详情里撤销，不要的镜像在镜像页「移除镜像」。
+
 ## 日常使用
 
 - **自动同步。** 会话开始和每次发消息时，从源电脑拉取。每轮结束时双向同步。面板的镜像页可以暂停自动同步。
@@ -50,7 +52,7 @@ flowchart LR
 | 首页 | 下一步提示、本机助手、配对进度、已配对电脑（双向权限、隧道、自检）、镜像（状态、冲突和待推送数、最近同步）、运行中的命令 |
 | 安装本机助手 | 让 agent 安装（一键开会话）、终端命令（后备，带复制按钮），检查本机助手 |
 | 电脑详情 | 双向权限、隧道、自检；修改授权、逐个项目开关执行权限、撤销配对 |
-| 镜像 | 目录、计数、最近同步、当前差异；立即同步、暂停或恢复自动同步、添加为 Kettu 项目 |
+| 镜像 | 目录、计数、最近同步、当前差异；立即同步、暂停或恢复自动同步、添加为 Kettu 项目、移除镜像（镜像文件夹被删后显示「目录已删除」） |
 | 会话改动 | 按 Kettu 会话列出这次对话推送到源电脑的改动；点进去是总表、每个文件的净变化和推送记录 |
 | 待同步、差异 | 还没同步的路径、状态和原因，三方差异；已写回的改动看「会话改动」 |
 | 同步日志 | 每次同步的触发、方向、推送、拉取、冲突、不写回清单，分页 |
@@ -120,7 +122,7 @@ npm run bundle                    # 生成 dist/remote-hand/ 独立插件目录
 
 ```json
 {
-  "version": "0.5.7",
+  "version": "0.5.8",
   "device": { "id": "…", "name": "MacMini" },
   "peers": [{
     "id": "<对端设备 id>",
@@ -193,7 +195,8 @@ npm run bundle                    # 生成 dist/remote-hand/ 独立插件目录
 - `{"op":"pushPatches","mirror","entry"}` → `{"value":{"files":[{"path","add","del","text"}]}}`：一次同步推送的差异，格式同上；0.5.4 以前的推送没有补丁。
 - `{"op":"upgrade","version"}` → `{"value":{"started":bool}}`：面板发现插件版本比助手新时调用。助手在自己所在插件目录的同级 `v-*` 目录里找 `plugin.json` 版本相同的那份，以独立进程运行它的 `cli.mjs repair`，重新注册 LaunchAgent 并替换本进程；找不到时 `not_found`。版本相同时 `started:false`。
 - `{"op":"knownProjects","roots":[…]}`（源电脑）→ `{"value":{"known":[…]}}`：面板上报本机在 Kettu 里开过会话的项目目录（≤200 个），助手只保留 Git 工作树根、去掉本机镜像目录，完全信任的对端自检时随权限一起取回。
-- `{"op":"mirrorCreate","peer","handRoot","name"?}` → `{"value":{"mirror":<mirror 对象>}}`，立即返回 `state:"creating"`，后台首次拉取。`name` 可选，用于同一源项目建第二份镜像。
+- `{"op":"mirrorCreate","peer","handRoot","name"?}` → `{"value":{"mirror":<mirror 对象>}}`，立即返回 `state:"creating"`，后台首次拉取。`name` 可选，用于同一源项目建第二份镜像。mirror 对象在镜像文件夹不存在时带 `missing:true`。
+- `{"op":"mirrorRemove","mirror"}` → `{"value":{"root"}}`：等当前同步结束后，删除这条镜像的记录、同步数据和命令记录；镜像文件夹不删。
 - `{"op":"mirror","mirror"}` → `{"value":{"mirror":<mirror 对象>,"changes":[{"path","state"}],"log":[<最近 20 条同步记录>]}}`。change `state`：`push`、`pull`、`conflict`、`notWritten`（另带 `reason`：`binary`/`symlink`/`ignored`/`untracked_delete`/`too_large`）。
 - `{"op":"syncLog","mirror","before"?}` → `{"value":{"entries":[…],"more":bool}}`，每页 50 条，按时间倒序。entry：`{"id","at","trigger","direction","ok","error","pushed":[path],"pulled":[path],"conflicts":[path],"notWritten":[path]}`；单条文件清单最多 200 项，超出带 `"truncated":true`。
 - `{"op":"fileDiff","mirror","path"}` → `{"value":{"path","state","diff"}}`：只读统一 diff（基线 → 镜像、基线 → 源电脑两段），diff 文本 ≤ 20000 字符，超出截断并带 `"truncated":true`。

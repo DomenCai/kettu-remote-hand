@@ -4,8 +4,8 @@ import path from 'node:path'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { setImmediate as yieldTurn, setTimeout as delay } from 'node:timers/promises'
 import { allowed } from './files.mjs'
-import { check, inside, size } from './state.mjs'
-import { details, diff, dirId, initialize, patches, pretty, sessionDiff, status, sync, validateSync } from './sync.mjs'
+import { check, inside, publicMirror, size } from './state.mjs'
+import { details, diff, dirId, forget, initialize, patches, pretty, sessionDiff, status, sync, validateSync } from './sync.mjs'
 import { remote } from './wire.mjs'
 
 function create(peer, { handRoot, name = path.basename(handRoot) }) {
@@ -133,6 +133,16 @@ export function brain(state) {
     }
     const m = state.mirrors.find(item => item.id === msg.mirror)
     check(m, '找不到镜像', 'unknown_mirror')
+    if (op === 'mirrorRemove') {
+      // 只删助手里的记录和同步数据；镜像文件夹留给用户处理，避免删掉还没写回的改动。
+      await queues.get(m.id)?.tail
+      queues.delete(m.id)
+      state.mirrors = state.mirrors.filter(x => x !== m)
+      state.jobs = state.jobs.filter(j => j.mirror !== m.id)
+      state.save()
+      forget(m)
+      return { root: m.root }
+    }
     if (op === 'autoSync') {
       check(typeof msg.enabled === 'boolean')
       m.autoSync = msg.enabled
@@ -149,7 +159,7 @@ export function brain(state) {
       const recent = logPage(log, null, 20, 128000).entries
       let budget = 256 * 1024 - size(recent) - size(m) - 128
       const end = changes.findIndex(c => (budget -= size(c) + 1) < 0)
-      return { mirror: m, changes: end < 0 ? changes : changes.slice(0, end), log: recent }
+      return { mirror: publicMirror(m), changes: end < 0 ? changes : changes.slice(0, end), log: recent }
     }
     if (op === 'fileDiff') return diff(m, req => call(m, req, 10000), msg.path)
     if (op === 'sessionChanges') {

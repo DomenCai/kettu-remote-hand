@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto'
 
-export const version = '0.5.7'
+export const version = '0.5.8'
 export const home = path.resolve(process.env.REMOTE_HAND_HOME || path.join(os.homedir(), '.remote-hand'))
 export const socketPath = path.join(home, 'control.sock')
 export const port = Number(process.env.REMOTE_HAND_PORT || 43811)
@@ -67,6 +67,9 @@ export function publicPeer({ key, ...peer }) {
   return peer
 }
 
+// missing：镜像文件夹已被删掉或移走，面板提示移除这条镜像。
+export const publicMirror = m => fs.existsSync(m.root) ? m : { ...m, missing: true }
+
 export function overview({ device, peers, mirrors, jobs }) {
-  return { version, device, peers: peers.map(publicPeer), mirrors, jobs }
+  return { version, device, peers: peers.map(publicPeer), mirrors: mirrors.map(publicMirror), jobs }
 }

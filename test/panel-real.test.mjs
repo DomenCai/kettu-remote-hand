@@ -101,4 +101,20 @@ test('面板驱动真实助手：认领、配对、隧道、建镜像、每轮�
     return o.peers[0].received?.level === 'projects'
   })
   await settle()
+
+  // 「本机」一行用 Kettu 里的电脑名，不用主机名。
+  assert.equal((await mini.data('home')).rows[0].title, '本机 · Mini')
+
+  // 镜像文件夹被删掉：标为失效，下一步提示移除；移除后助手不再有这条镜像和它的同步数据。
+  fs.rmSync(mirror.root, { recursive: true, force: true })
+  let home2 = await mini.data('home')
+  assert.deepEqual(home2.rows.find(r => r.id === 'mirror.' + id).badges.map(b => b.text), ['目录已删除'])
+  assert.equal(home2.rows.find(r => r.id === 'next').title, '移除失效的镜像')
+  const detail2 = await mini.data('mirror', { mirror: id })
+  assert.equal(detail2.badges[0].text, '目录已删除')
+  assert.ok(detail2.actions.find(a => a.id === 'remove').destructive)
+  const removed = await mini.act('mirror', 'remove', { params: { mirror: id } })
+  assert.match(removed.notice, /已移除镜像/)
+  assert.deepEqual((await overview()).mirrors, [])
+  assert.equal(fs.existsSync(path.join(brain.home, id)), false)
 })
