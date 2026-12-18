@@ -13,9 +13,11 @@ function create(peer, { handRoot, name = path.basename(handRoot) }) {
   check(access && (access.level === 'full' || access.projects.some(p => p.root === handRoot)),
     '未获该项目授权', 'forbidden')
   const valid = s => typeof s === 'string' && s.trim() && !/[/\\\x00-\x1f]/.test(s) && s !== '.' && s !== '..'
-  check(valid(peer.name) && valid(name), '镜像名称无效')
+  // 目录名用对方在 Kettu 里的电脑名（面板同步过来），去掉不能出现在文件名里的字符。
+  const folder = peer.name.replace(/[/\\\x00-\x1f]/g, '-')
+  check(valid(folder) && valid(name), '镜像名称无效')
   const id = randomBytes(8).toString('hex')
-  const parent = path.join(os.homedir(), 'Mirrors', peer.name)
+  const parent = path.join(os.homedir(), 'Mirrors', folder)
   fs.mkdirSync(parent, { recursive: true })
   let root = path.join(fs.realpathSync(parent), name)
   if (fs.lstatSync(root, { throwIfNoEntry: false })) root += '-' + id.slice(0, 6)

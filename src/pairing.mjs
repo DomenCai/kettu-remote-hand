@@ -69,6 +69,14 @@ export function pairing(state) {
       state.save()
       return { peer: publicPeer(p) }
     }
+    if (op === 'rename') {
+      // 面板把对方在 Kettu 里的电脑名同步过来；新镜像按它建目录，已有镜像的目录不动。
+      const p = state.peer(req.peer)
+      check(label(req.name), '电脑名无效')
+      p.name = req.name
+      state.save()
+      return { peer: publicPeer(p) }
+    }
     if (op === 'revoke' || op === 'forget') {
       const p = state.peer(req.peer)
       state.peers = state.peers.filter(item => item !== p)

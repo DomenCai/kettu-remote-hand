@@ -11,7 +11,7 @@ function assistant(device) {
       a.ops.push(op === 'claim' ? { op } : body)
       const peer = id => a.peers.find(p => p.id === id)
       switch (op) {
-        case 'overview': return { value: { version: a.version ?? '0.5.6', device: a.device, peers: a.peers, mirrors: a.mirrors, jobs: a.jobs } }
+        case 'overview': return { value: { version: a.version ?? '0.5.7', device: a.device, peers: a.peers, mirrors: a.mirrors, jobs: a.jobs } }
         case 'pairStart':
           if (a.peers.some(p => p.hostId === body.hostId)) return { error: 'already paired', code: 'invalid' }
           a.pending = body
@@ -31,6 +31,7 @@ function assistant(device) {
           return { value: { peer: p } }
         }
         case 'tunnel': peer(body.peer).tunnelPort = body.localPort; return { value: {} }
+        case 'rename': peer(body.peer).name = body.name; return { value: {} }
         case 'sessionChanges': return { value: { sessions: [{ session: 's1', first: 1, last: 2, pushes: 2, files: ['lib/a.dart', 'README.md'] }] } }
         case 'sessionDiff': return { value: {
           files: [
@@ -130,7 +131,7 @@ test('认领窗口关闭或助手未运行时给出设置提示', async () => {
   // 安装页：同样的一键安装，没有 agent 时用按本版本查找插件目录的终端命令（带复制按钮的代码块）。
   const install = await pc.data('install')
   assert.deepEqual(install.actions.map(a => a.id), ['install', 'check'])
-  assert.match(install.body, /```sh\n\(ls -td [^`]*"version": "0\.5\.6"[^`]*src\/cli\.mjs" setup[^`]*\)\n```/)
+  assert.match(install.body, /```sh\n\(ls -td [^`]*"version": "0\.5\.7"[^`]*src\/cli\.mjs" setup[^`]*\)\n```/)
   assert.match((await pc.act('install', 'check')).error, /安装本机助手/)
   pc.helperDown = false
   pc.helper.window = true
@@ -150,7 +151,7 @@ test('插件已更新、助手还是旧版时，请助手自己更新；不支�
   pc.start()
   await settle()
   let self = (await pc.data('home')).rows[0]
-  assert.deepEqual(pc.helper.ops.filter(o => o.version), [{ version: '0.5.6' }])
+  assert.deepEqual(pc.helper.ops.filter(o => o.version), [{ version: '0.5.7' }])
   assert.equal(self.badges[0].text, '正在更新')
 
   const old = computer('book', 'Book', new Map())
@@ -215,6 +216,12 @@ test('配对经 remote.stream 自动完成，镜像端建立隧道并自检', as
   assert.ok(home.rows.some(r => r.id === 'inbound' && r.badges[0].text === '已完成'))
   assert.equal(mini.helper.peers.length, 1)
   assert.equal(peer.hostId, 'book')
+  // 助手记下的对方电脑名同步成 Kettu 里的名字，新镜像按它建目录。
+  assert.equal(peer.name, 'Book')
+  // 在 Kettu 里改名后，刷新面板时同步给助手。
+  book.name = 'MacBook'
+  await mini.act('home', 'refresh')
+  assert.equal(mini.helper.peers[0].name, 'MacBook')
   assert.deepEqual([pad.helper.peers.length, pad.storage.pairing ?? null], [0, null])
 })
 

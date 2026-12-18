@@ -68,6 +68,8 @@ test('面板驱动真实助手：认领、配对、隧道、建镜像、每轮�
     return m?.state === 'ready' ? m : null
   })
   assert.equal(read(mirror.root, 'a.txt'), 'base\n')
+  // 镜像目录用源电脑在 Kettu 里的电脑名，不用它的主机名。
+  assert.equal(path.basename(path.dirname(mirror.root)), 'Book')
   assert.ok(fs.existsSync(path.join(mirror.root, 'CLAUDE.local.md')))
 
   // 镜像里改文件，一轮结束后自动写回源电脑。

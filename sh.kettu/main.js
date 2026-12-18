@@ -1,6 +1,6 @@
 // Remote Hand 面板脚本：认领本机助手、维护到源电脑的隧道、转交配对消息、
 // 按会话事件触发同步，并只读展示配对、镜像、同步日志和命令。接口见 README「面板接口」。
-const version = '0.5.6'
+const version = '0.5.7'
 const channel = 'remote-hand'
 const recheck = 60000
 const pairTtl = 600000
@@ -111,6 +111,11 @@ async function reconcile() {
     const wanted = o.peers.filter(p => p.received)
     const hosts = await kettu.call('remote.hosts.list')
     cache.hosts = hosts
+    // 对方在 Kettu 里的电脑名同步给助手（配对时助手只知道对方的主机名，改名后也要跟上）。
+    for (const p of o.peers) {
+      const name = hosts.find(h => h.id === p.hostId)?.name
+      if (name && name !== p.name) await api('rename', { peer: p.id, name }).catch(() => {})
+    }
     if (o.peers.some(p => p.granted?.level === 'full')) await reportProjects().catch(() => {})
     const open = await kettu.call('remote.forward.list')
     const match = (t, p) => t.hostId === p.hostId && t.remotePort === p.port
@@ -368,7 +373,7 @@ async function overview() {
   return cache.o
 }
 
-// 对方在 Kettu 里的电脑名；没有就用对方助手报的主机名。
+// 对方在 Kettu 里的电脑名；对方不在已配对列表时用助手记下的名字。
 function nameOf(peer) {
   return cache.hosts.find(h => h.id === peer?.hostId)?.name ?? peer?.name ?? '对方电脑'
 }

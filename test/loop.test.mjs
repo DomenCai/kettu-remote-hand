@@ -305,7 +305,7 @@ test('按版本号在插件目录旁边找到新版本，找不到时报原因',
   s.setup()
   await s.claim()
   await s.api('upgrade', { version: '9.9.9' }, 'not_found')
-  assert.deepEqual(await s.api('upgrade', { version: '0.5.6' }), { started: false })
+  assert.deepEqual(await s.api('upgrade', { version: '0.5.7' }), { started: false })
 })
 
 test('禁用 launchd 时 setup 独立拉起后台助手并可重复调用', async t => {

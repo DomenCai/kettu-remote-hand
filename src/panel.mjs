@@ -24,7 +24,7 @@ export function panel(state, mirrors) {
       return { device: state.device }
     }
     if (op === 'overview') return { ...overview(state), jobs: await mirrors.running() }
-    if (['pairStart', 'pairAccept', 'pairComplete', 'pairConfirm', 'grant', 'revoke', 'forget'].includes(op))
+    if (['pairStart', 'pairAccept', 'pairComplete', 'pairConfirm', 'grant', 'rename', 'revoke', 'forget'].includes(op))
       return pair(msg)
     if (op === 'tunnel') {
       const peer = state.peer(msg.peer)
