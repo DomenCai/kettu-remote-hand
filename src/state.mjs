@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto'
 
-export const version = '0.5.5'
+export const version = '0.5.6'
 export const home = path.resolve(process.env.REMOTE_HAND_HOME || path.join(os.homedir(), '.remote-hand'))
 export const socketPath = path.join(home, 'control.sock')
 export const port = Number(process.env.REMOTE_HAND_PORT || 43811)

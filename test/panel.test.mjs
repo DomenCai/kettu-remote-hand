@@ -11,7 +11,7 @@ function assistant(device) {
       a.ops.push(op === 'claim' ? { op } : body)
       const peer = id => a.peers.find(p => p.id === id)
       switch (op) {
-        case 'overview': return { value: { version: a.version ?? '0.5.5', device: a.device, peers: a.peers, mirrors: a.mirrors, jobs: a.jobs } }
+        case 'overview': return { value: { version: a.version ?? '0.5.6', device: a.device, peers: a.peers, mirrors: a.mirrors, jobs: a.jobs } }
         case 'pairStart':
           if (a.peers.some(p => p.hostId === body.hostId)) return { error: 'already paired', code: 'invalid' }
           a.pending = body
@@ -122,12 +122,15 @@ test('认领窗口关闭或助手未运行时给出设置提示', async () => {
   pc.helperDown = true
   home = await pc.data('home')
   assert.match(home.rows[0].subtitle, /安装本机助手/)
-  assert.deepEqual(home.actions.map(a => a.id), ['open.install', 'refresh'])
+  assert.deepEqual(home.actions.map(a => a.id), ['install', 'open.install', 'refresh'])
+  // 一键安装：面板开会话让 agent 调用 hand_setup。
+  assert.match((await pc.act('home', 'install')).notice, /批准 hand_setup/)
+  assert.deepEqual(pc.started.map(s => [s.title, /hand_setup/.test(s.prompt)]), [['安装 Remote Hand 本机助手', true]])
 
-  // 安装页：发给 agent 的一段话和按本版本查找插件目录的终端命令，都放在带复制按钮的代码块里。
+  // 安装页：同样的一键安装，没有 agent 时用按本版本查找插件目录的终端命令（带复制按钮的代码块）。
   const install = await pc.data('install')
-  assert.match(install.body, /```text\n[^`]*hand_setup[^`]*\n```/)
-  assert.match(install.body, /```sh\n\(ls -td [^`]*"version": "0\.5\.5"[^`]*src\/cli\.mjs" setup[^`]*\)\n```/)
+  assert.deepEqual(install.actions.map(a => a.id), ['install', 'check'])
+  assert.match(install.body, /```sh\n\(ls -td [^`]*"version": "0\.5\.6"[^`]*src\/cli\.mjs" setup[^`]*\)\n```/)
   assert.match((await pc.act('install', 'check')).error, /安装本机助手/)
   pc.helperDown = false
   pc.helper.window = true
@@ -147,7 +150,7 @@ test('插件已更新、助手还是旧版时，请助手自己更新；不支�
   pc.start()
   await settle()
   let self = (await pc.data('home')).rows[0]
-  assert.deepEqual(pc.helper.ops.filter(o => o.version), [{ version: '0.5.5' }])
+  assert.deepEqual(pc.helper.ops.filter(o => o.version), [{ version: '0.5.6' }])
   assert.equal(self.badges[0].text, '正在更新')
 
   const old = computer('book', 'Book', new Map())
@@ -181,7 +184,7 @@ test('配对经 remote.stream 自动完成，镜像端建立隧道并自检', as
   const bus = new Map()
   const book = computer('book', 'Book', bus)
   const mini = computer('mini', 'Mac mini', bus)
-  // 第三台在线电脑也装了插件：镜像端认不出发起方，会给它也发一份应答，它应当忽略。
+  // 第三台在线电脑也装了插件：应答只回给发起方，它不受影响。
   const pad = computer('pad', 'Pad', bus)
   book.start()
   mini.start()
@@ -240,6 +243,22 @@ test('镜像端拒绝配对时把错误回传给源电脑', async () => {
   await settle()
   assert.equal(book.storage.pairing.state, 'failed')
   assert.match(book.storage.pairing.error, /对方：device mismatch/)
+})
+
+test('发起方的 Kettu 过旧（fromHostId 是设备 id）时，镜像端说明原因', async () => {
+  const bus = new Map()
+  const book = computer('book', 'Book', bus)
+  const mini = computer('mini', 'Mac mini', bus)
+  book.oldKettu = true
+  book.start()
+  mini.start()
+  await settle()
+  await book.act('pair', 'pair', { values: { host: 'mini', level: 'full', projects: '', exec: false } })
+  await settle()
+  assert.equal(mini.storage.inbound.state, 'failed')
+  assert.match(mini.storage.inbound.error, /0\.1\.83/)
+  assert.equal(mini.helper.peers.length, 0)
+  assert.equal(book.storage.pairing.state, 'waiting')
 })
 
 test('修改授权后通知对方刷新，撤销后关闭隧道', async () => {
@@ -319,11 +338,15 @@ test('接手项目、镜像详情、差异、日志和命令视图', async () =>
   const r = await mini.act('take', 'take', { values: { project: '0', handRoot: '', name: '' } })
   assert.deepEqual(r.open, { view: 'mirror', params: { mirror: 'm1' } })
   assert.deepEqual(mini.helper.ops.at(-1), { peer, handRoot: '/Users/me/app' })
+  // 建好镜像后请用户确认加成 Kettu 项目；镜像页的按钮可以再加，已是项目时不再弹确认。
+  assert.deepEqual(mini.projects, ['/Users/me/Mirrors/book/app'])
+  assert.match(r.notice, /已添加为 Kettu 项目/)
+  assert.match((await mini.act('mirror', 'project', { params: { mirror: 'm1' } })).notice, /已经是 Kettu 项目/)
 
   let home = await mini.data('home')
   const row = home.rows.find(r => r.id === 'mirror.m1')
   assert.deepEqual(row.badges.map(b => b.text), ['首次拉取中', '1 个冲突', '1 待推送'])
-  assert.equal(home.rows.find(r => r.id === 'next').title, '把镜像加成 Kettu 项目')
+  assert.equal(home.rows.find(r => r.id === 'next').title, '在镜像项目里开会话')
 
   // 镜像会话的第一条消息附上镜像说明（对所有 agent 有效），同一会话只附一次。
   const project = '/Users/me/Mirrors/book/app/lib'

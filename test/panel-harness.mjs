@@ -12,11 +12,12 @@ const tick = () => new Promise(resolve => setImmediate(resolve))
 export const settle = async () => { for (let i = 0; i < 20; i++) await tick() }
 
 // 假 Kettu 宿主：一台电脑上的插件脚本。bus 把 remote.stream 投递给同名主机。
-// 与真实 Kettu 一致：remote.message 的 fromHostId 是发送方的设备 id（'device-' + 主机 id），不是它的主机 id。
+// 与 Kettu 0.1.83 起一致：remote.message 的 fromHostId 是发送方的主机 id；oldKettu 为 true 时模拟旧版给设备 id。
+// projects 记下 projects.add 收到的目录，projectOutcome 决定用户的选择（默认确认添加）。
 // helper 提供 fetch(url, init) → {status, body}；forward(hostId, remotePort) 决定隧道的本机端口。
 export function computer(hostId, name, bus, { apiUrl = 'http://127.0.0.1:43813', helper, forward } = {}) {
   const pc = {
-    hostId, name, storage: {}, tunnels: [], calls: [], status: null, handlers: {}, exports: {},
+    hostId, name, storage: {}, tunnels: [], calls: [], status: null, handlers: {}, exports: {}, projects: [], projectOutcome: 'added',
     settings: { apiUrl }, helper,
     offline: false, timers: new Map(),
     on(event, input) { return pc.handlers[event](input) },
@@ -41,6 +42,12 @@ export function computer(hostId, name, bus, { apiUrl = 'http://127.0.0.1:43813',
           return pc.helper.fetch(key, value)
         case 'remote.hosts.list': return [...bus.values()].map(o => ({ id: o.hostId, name: o.name, platform: 'darwin', online: !o.offline, isSelf: o === pc }))
         case 'sessions.list': return { sessions: structuredClone(pc.sessions ?? []) }
+        case 'sessions.start': (pc.started ??= []).push(key); return { id: 'started-' + pc.started.length, title: key.title ?? null }
+        case 'projects.add': {
+          const outcome = pc.projects.includes(key.path) ? 'already_registered' : pc.projectOutcome
+          if (outcome === 'added') pc.projects.push(key.path)
+          return { outcome, added: outcome === 'added', project: ['added', 'already_registered'].includes(outcome) ? { path: key.path, name: key.path.split('/').pop() } : null }
+        }
         case 'remote.forward.list': return structuredClone(pc.tunnels)
         case 'remote.forward.open': {
           const t = { id: 't' + (++n), hostId: key.hostId, remotePort: key.remotePort, localHost: '127.0.0.1', localPort: forward ? forward(key.hostId, key.remotePort) : 50000 + n, createdAt: 1 }
@@ -52,7 +59,7 @@ export function computer(hostId, name, bus, { apiUrl = 'http://127.0.0.1:43813',
           const to = bus.get(key.hostId)
           if (!to || to.offline) throw new Error('host offline')
           assert.ok(JSON.stringify(key.payload).length < 256 * 1024)
-          setImmediate(() => to.handlers['remote.message']({ fromHostId: 'device-' + hostId, channel: key.channel, payload: structuredClone(key.payload) }))
+          setImmediate(() => to.handlers['remote.message']({ fromHostId: pc.oldKettu ? 'device-' + hostId : hostId, channel: key.channel, payload: structuredClone(key.payload) }))
           return null
         }
         default: throw new Error('unexpected call ' + name)

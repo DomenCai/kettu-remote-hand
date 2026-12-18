@@ -1,6 +1,6 @@
 // Remote Hand 面板脚本：认领本机助手、维护到源电脑的隧道、转交配对消息、
 // 按会话事件触发同步，并只读展示配对、镜像、同步日志和命令。接口见 README「面板接口」。
-const version = '0.5.5'
+const version = '0.5.6'
 const channel = 'remote-hand'
 const recheck = 60000
 const pairTtl = 600000
@@ -15,11 +15,12 @@ class ApiError extends PanelError {
 const fail = message => { throw new PanelError(message) }
 const need = (ok, message) => { if (!ok) fail(message) }
 
-const setupHint = '本机助手未就绪。点「安装本机助手」，按说明让 agent 安装或在终端运行一条命令，再刷新本面板。'
-const urlHint = '请在插件设置里填写本机助手地址 http://127.0.0.1:43813 并保存（只能手动保存，agent 改不了这一项）。'
+const setupHint = '本机助手未就绪。点「安装本机助手」，在打开的会话里批准一次工具调用，装好后点「刷新」。'
+const urlHint = '请在插件设置里填写本机助手地址 http://127.0.0.1:43813 并保存。每台电脑只需一次，插件更新不会清掉；Kettu 只认手动保存的地址，插件和 agent 都改不了这一项。'
 const claimHint = '本机助手的认领窗口已关闭。点「安装本机助手」，再安装一次即可重新打开窗口，10 分钟内刷新本面板。'
 
-// 安装本机助手的两种方式。命令按插件名和版本号找到 Kettu 里本版本的目录，升级后版本目录名会变，不能写死。
+// 安装本机助手：面板开会话让 agent 调用 hand_setup；没有可用 agent 时用终端命令。
+// 命令按插件名和版本号找到 Kettu 里本版本的目录，升级后版本目录名会变，不能写死。
 const installPrompt = '请调用 Remote Hand 插件的 hand_setup 工具，安装并启动本机远程助手，完成后告诉我结果。'
 // 整条包在子 shell 里：zsh 在当前 shell 执行管道最后一段，裸 exit 会关掉用户的终端。
 const installCommand = '(ls -td "$HOME/Library/Application Support/Kettu/marketplace/kettu-plugins"/*/v-*/ | while IFS= read -r d; do ' +
@@ -221,9 +222,9 @@ exports.ensure_tunnel = async (args = {}) => {
 }
 
 // ---------- 配对：源电脑发起，消息经 remote.stream 在两端面板之间原样转交 ----------
-// Kettu 的 remote.message.fromHostId 实际是对方的设备 id，和 remote.hosts.list / stream.send 用的主机 id
-// 不是一回事，所以消息寻址不用它：配对靠随机配对号对应，应答方把应答发给每台在线电脑并注明收件主机 id，
-// 发起方在确认里回传这个 id，应答方由此得知发起方的主机 id；配对后的通知带发送方助手的设备 id。
+// 回发用 remote.message 的 fromHostId：Kettu 0.1.83 起它是发送方的主机 id，更早的版本给的是设备 id。
+// 随机配对号把应答对应到这一次配对；配对后的通知带发送方助手的设备 id。
+const oldKettu = '对方的 Kettu 版本过旧，请把两台电脑都更新到 0.1.83 或更高版本后重新配对。'
 
 async function send(hostId, payload) {
   await kettu.call('remote.stream.send', { hostId, channel, payload })
@@ -249,57 +250,50 @@ async function others() {
 
 const pairId = value => typeof value === 'string' && /^[a-f0-9]{32}$/.test(value)
 
-async function onOffer(pair, offer) {
-  // 镜像电脑：对方要授予本机权限，自动应答。不知道对方的主机 id，就对每台在线电脑各应答一份。
+async function onOffer(pair, offer, from) {
+  // 镜像电脑：对方要授予本机权限，自动应答。
   const name = typeof offer?.name === 'string' ? offer.name.slice(0, 100) : '对方电脑'
   await setInbound({ state: 'waiting', name, pair })
-  let sent = 0
-  let failure = null
-  for (const h of await others()) {
-    try {
-      const { message: answer } = await api('pairAccept', { hostId: h.id, message: offer })
-      await send(h.id, { step: 'answer', pair, to: h.id, message: answer })
-      sent++
-    } catch (error) {
-      failure ??= message(error)
-    }
+  try {
+    need((await others()).some(h => h.id === from), oldKettu)
+    const { message: answer } = await api('pairAccept', { hostId: from, message: offer })
+    await send(from, { step: 'answer', pair, message: answer })
+  } catch (error) {
+    await setInbound({ state: 'failed', name, pair, error: message(error) })
+    await send(from, { step: 'error', pair, error: message(error) }).catch(() => {})
   }
-  if (sent) return
-  const error = failure ?? '本机看不到在线的已配对电脑'
-  await setInbound({ state: 'failed', name, pair, error })
-  for (const h of await others().catch(() => [])) await send(h.id, { step: 'error', pair, error }).catch(() => {})
 }
 
-kettu.on('remote.message', async ({ channel: name, payload }) => {
+kettu.on('remote.message', async ({ fromHostId: from, channel: name, payload }) => {
   if (name !== channel || !payload || typeof payload !== 'object') return
   const { step, pair, message: body } = payload
   if (step === 'offer' && pairId(pair)) {
-    await onOffer(pair, body)
-  } else if (step === 'answer' && pairId(pair) && typeof payload.to === 'string') {
+    await onOffer(pair, body, from)
+  } else if (step === 'answer' && pairId(pair)) {
     const p = await pairing()
-    if (!p || p.pair !== pair || p.state !== 'waiting') return
+    if (!p || p.pair !== pair || p.state !== 'waiting' || p.hostId !== from) return
     try {
       const { peer, message: confirm } = await api('pairComplete', { hostId: p.hostId, message: body })
-      await send(p.hostId, { step: 'confirm', pair, to: payload.to, message: confirm })
+      await send(p.hostId, { step: 'confirm', pair, message: confirm })
       await setPairing({ ...p, state: 'done', peer: peer.id, at: Date.now() })
     } catch (error) {
       await setPairing({ ...p, state: 'failed', error: message(error), at: Date.now() })
     }
-  } else if (step === 'confirm' && pairId(pair) && typeof payload.to === 'string') {
+  } else if (step === 'confirm' && pairId(pair)) {
     const inbound = await kettu.call('storage.get', 'inbound')
     const name = inbound?.pair === pair ? inbound.name : '对方电脑'
     try {
-      // to 是本机在发起方那里的收件主机 id，也就是发起方本身的主机 id；握手证明保证它没有被换掉。
-      await api('pairConfirm', { hostId: payload.to, message: body })
+      // 握手证明绑定了发起方的主机 id，from 被换掉时助手会拒绝。
+      await api('pairConfirm', { hostId: from, message: body })
       await setInbound({ state: 'done', name, pair })
       await ensureTunnels(true)
     } catch (error) {
       await setInbound({ state: 'failed', name, pair, error: message(error) })
-      await send(payload.to, { step: 'error', pair, error: message(error) }).catch(() => {})
+      await send(from, { step: 'error', pair, error: message(error) }).catch(() => {})
     }
   } else if (step === 'error' && pairId(pair)) {
     const p = await pairing()
-    if (p && p.pair === pair && p.state !== 'failed') {
+    if (p && p.pair === pair && p.hostId === from && p.state !== 'failed') {
       const note = p.state === 'done' ? '；本机已记下对方，请在电脑详情里撤销后重新配对' : ''
       await setPairing({ ...p, state: 'failed', error: '对方：' + String(payload.error ?? '未知错误').slice(0, 200) + note, at: Date.now() })
     }
@@ -431,7 +425,11 @@ async function home() {
   } catch (error) {
     return {
       rows: [{ id: 'setup', title: '本机助手未连接', subtitle: message(error), icon: 'info', badges: [badge('需要设置', 'warning')] }],
-      actions: [link('install', '安装本机助手', {}, { icon: 'tool', primary: true }), button('refresh', '刷新', { icon: 'reload' })]
+      actions: [
+        button('install', '安装本机助手', { icon: 'tool', primary: true }),
+        link('install', '其他安装方式', {}, { icon: 'info' }),
+        button('refresh', '刷新', { icon: 'reload' })
+      ]
     }
   }
   const states = (await ensureTunnels().catch(() => ({}))) ?? {}
@@ -446,7 +444,7 @@ async function home() {
     const text = p.state === 'done' ? '已完成' : p.state === 'failed' ? '失败' : expired ? '已过期' : '等待对方'
     rows.push({
       id: 'pairing', title: '配对 ' + p.hostName, icon: 'link', badges: [badge(text, tone)],
-      subtitle: p.state === 'failed' ? p.error : expired ? '对方没有响应。确认对方已安装并启用本插件、打开过 Kettu，再重新配对。'
+      subtitle: p.state === 'failed' ? p.error : expired ? '对方没有响应。确认对方已安装并启用本插件、打开过 Kettu，两台 Kettu 都是 0.1.83 或更高版本，再重新配对。'
         : p.state === 'done' ? '对方已完成配对' : '已发出邀请，对方的远程助手会自动应答。',
       actions: p.state === 'waiting' && !expired ? [] : [button('pair.clear', '清除提示')]
     })
@@ -508,18 +506,20 @@ function installView() {
   return {
     title: '安装或更新本机助手', icon: 'tool',
     body: [
-      '每台电脑装一次。本机助手是常驻的后台程序，负责配对、同步和执行命令；面板脚本不能启动程序，所以要借 agent 或终端装一次。',
-      '插件升级后一般不用再装：打开本面板时，本机助手会自己换成新版本（0.5.4 起）；agent 第一次用到远程助手的工具时也会自动修复。只有面板提示自动更新失败时，才需要按下面再装一次。',
-      '### 方式一：让 agent 安装',
-      '复制下面这段话，在 Kettu 里开一个会话（无项目也可以），发给任意 agent。它调用工具时请批准。',
-      '```text\n' + installPrompt + '\n```',
-      '### 方式二：终端运行',
+      '每台电脑装一次。本机助手是常驻的后台程序，负责配对、同步和执行命令；面板脚本不能启动程序，所以借 agent 装一次。',
+      '插件升级后一般不用再装：打开本面板时，本机助手会自己换成新版本（0.5.4 起）；agent 会话启动时也会自动修复。只有面板提示自动更新失败时，才需要再装一次。',
+      '### 让 agent 安装',
+      '点下面的「让 agent 安装」，Kettu 会开一个会话，让默认 agent 调用 hand_setup。在会话里批准这次工具调用即可。',
+      '### 没有可用的 agent 时',
       '复制下面的命令，打开「终端」粘贴运行。',
       '```sh\n' + installCommand + '\n```',
       '### 装好之后',
-      '10 分钟内点下面的「检查本机助手」，面板会自动认领本机助手。插件设置里的本机助手地址要手动保存为 `http://127.0.0.1:43813`。'
+      '10 分钟内点「检查本机助手」，面板会自动认领本机助手。插件设置里的本机助手地址要手动保存为 `http://127.0.0.1:43813`，每台电脑一次，插件更新不会清掉。'
     ].join('\n\n'),
-    actions: [button('check', '检查本机助手', { icon: 'reload', primary: true })]
+    actions: [
+      button('install', '让 agent 安装', { icon: 'tool', primary: true }),
+      button('check', '检查本机助手', { icon: 'reload' })
+    ]
   }
 }
 
@@ -545,8 +545,8 @@ function nextStep(o, p, used) {
   const fresh = o.mirrors.find(m => m.state !== 'error' && !used.includes(m.id))
   if (fresh) {
     return {
-      title: '把镜像加成 Kettu 项目',
-      text: '在 Kettu 里添加项目，选择文件夹 ' + fresh.root + '（镜像页可复制路径），然后在这个项目里开会话。'
+      title: '在镜像项目里开会话',
+      text: '在侧边栏打开镜像项目 ' + base(fresh.root) + '，开会话干活。还没加成项目的，在镜像页点「添加为 Kettu 项目」。'
     }
   }
   return {
@@ -704,7 +704,7 @@ async function mirrorView({ mirror: id }) {
     ],
     body: [
       lines.length ? '**当前差异**\n\n' + lines.join('\n') : '镜像与源电脑一致。',
-      '**怎么用**：在 Kettu 里添加项目，选择下面这个文件夹，然后在这个项目里开会话。冲突由 agent 用 hand_diff / hand_resolve 处理。',
+      '**怎么用**：在侧边栏打开这个镜像项目开会话；还没加成项目的，点下面的「添加为 Kettu 项目」。冲突由 agent 用 hand_diff / hand_resolve 处理。',
       '```text\n' + m.root + '\n```'
     ].join('\n\n'),
     actions: [
@@ -713,9 +713,21 @@ async function mirrorView({ mirror: id }) {
       button('autoSync', m.autoSync ? '暂停自动同步' : '恢复自动同步'),
       link('changes', '待同步', { mirror: m.id }, { icon: 'list' }),
       link('log', '同步日志', { mirror: m.id }, { icon: 'clock' }),
-      link('jobs', '命令记录', { mirror: m.id }, { icon: 'play' })
+      link('jobs', '命令记录', { mirror: m.id }, { icon: 'play' }),
+      button('project', '添加为 Kettu 项目', { icon: 'plus' })
     ]
   }
+}
+
+// 请用户在确认卡里把镜像目录加成 Kettu 项目，返回给用户看的结果。
+async function addProject(root) {
+  const { outcome } = await kettu.call('projects.add', { path: root, reason: '把 Remote Hand 镜像加成项目，之后在这个项目里开会话干活。' })
+  return {
+    added: '已添加为 Kettu 项目，在侧边栏打开它开会话。',
+    already_registered: '镜像已经是 Kettu 项目。',
+    declined: '没有添加为项目；需要时在镜像页点「添加为 Kettu 项目」。',
+    expired: '确认超时，没有添加为项目；需要时在镜像页点「添加为 Kettu 项目」。'
+  }[outcome]
 }
 
 async function changesView({ mirror: id }) {
@@ -930,6 +942,10 @@ async function operate({ view, action, row, params = {}, values = {} }) {
     if (view === 'home' || view === 'overview') await ensureTunnels(true)
     return {}
   }
+  if (action === 'install') {
+    await kettu.call('sessions.start', { prompt: installPrompt, title: '安装 Remote Hand 本机助手' })
+    return { notice: '已开会话「安装 Remote Hand 本机助手」，在会话里批准 hand_setup 工具调用，装好后回来点「刷新」。' }
+  }
   if (view === 'install' && action === 'check') {
     await overview()
     return { open: { view: 'home' }, notice: '本机助手已就绪' }
@@ -1015,9 +1031,15 @@ async function operate({ view, action, row, params = {}, values = {} }) {
     const name = String(values.name ?? '').trim()
     await ensureTunnels(true)
     const { mirror } = await api('mirrorCreate', name ? { peer, handRoot, name } : { peer, handRoot })
-    return { open: { view: 'mirror', params: { mirror: mirror.id } }, notice: '正在首次拉取，完成后状态会变为就绪。' }
+    // 镜像已建好，添加项目失败只提示，不当成建镜像失败。
+    const project = await addProject(mirror.root).catch(error => '添加项目失败：' + message(error))
+    return { open: { view: 'mirror', params: { mirror: mirror.id } }, notice: '正在首次拉取。' + project }
   }
   if (view === 'mirror') {
+    if (action === 'project') {
+      const { mirror } = await api('mirror', { mirror: params.mirror })
+      return { notice: await addProject(mirror.root) }
+    }
     if (action === 'sync') {
       await ensureTunnels(true)
       await api('sync', { mirror: params.mirror, direction: 'both' })

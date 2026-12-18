@@ -2,14 +2,14 @@
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "kettu-remote-hand",
   "displayName": "Remote Hand",
-  "version": "0.5.5",
+  "version": "0.5.6",
   "description": "在另一台已配对电脑上用本地镜像改项目，自动与源电脑同步，测试、构建和 Git 回源电脑执行。",
   "extensions": {
     "sh.kettu": {
       "format": 1,
       "api": 1,
       "script": "./sh.kettu/main.js",
-      "permissions": ["remote.hosts", "remote.forward", "remote.stream", "sessions.summary", "prompt.attach", "tools", "network.custom"],
+      "permissions": ["remote.hosts", "remote.forward", "remote.stream", "sessions.summary", "prompt.attach", "tools", "network.custom", "projects.add", "sessions.start"],
       "events": ["session.started", "session.beforeSend", "session.turnEnded"],
       "actions": [
         { "id": "open", "title": { "en": "Remote Hand", "zh-CN": "远程助手" }, "icon": "globe" }

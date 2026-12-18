@@ -1,4 +1,4 @@
-# Kettu Remote Hand 0.5.5
+# Kettu Remote Hand 0.5.6
 
 用另一台电脑上的 Claude、Codex 等账号，改这台电脑上的项目。
 
@@ -10,20 +10,20 @@ flowchart LR
 
 ## 四步上手
 
-1. **两台电脑都装好。** 两台 Mac 先在 Kettu 里配对，允许端口转发；都要有 Node.js 22+ 和 Git。在 Kettu 从 GitHub 安装 `DomenCai/kettu-remote-hand`（两台必须同一来源），启用脚本、MCP 和 Skill。然后打开「远程助手」面板，按页面提示：
-   - 在插件设置里手动保存「本机助手地址」`http://127.0.0.1:43813`；
-   - 点「安装本机助手」，复制页面上的话发给任意 agent，或复制命令在终端运行；10 分钟内点「检查本机助手」。
+1. **两台电脑都装好。** 两台 Mac 都用 Kettu 0.1.83 或更高版本，先在 Kettu 里配对，允许端口转发；都要有 Node.js 22+ 和 Git。在 Kettu 从 GitHub 安装 `DomenCai/kettu-remote-hand`（两台必须同一来源），启用脚本、MCP 和 Skill。然后打开「远程助手」面板，按页面提示：
+   - 在插件设置里手动保存「本机助手地址」`http://127.0.0.1:43813`（每台电脑一次，插件更新不会清掉；Kettu 只认手动保存的地址）；
+   - 点「安装本机助手」，面板会开一个会话让 agent 调用 `hand_setup`，在会话里批准这次工具调用；10 分钟内回面板点「刷新」。没有可用 agent 时，按「其他安装方式」复制命令在终端运行。
 2. **在源电脑上配对。** 面板点「配对电脑」，选干活的电脑，再选信任档（必选，没有默认值）：
    - **完全信任**：对方可镜像本机任意 Git 项目，并能以本机当前用户身份执行任意命令（可读写本机任何文件、使用本机 Git 凭据）。只给你自己的电脑。
    - **按项目授权**：对方只能镜像列出的项目；打开「允许执行命令」的项目才能跑测试、构建和 Git。
 
    对方会自动应答，不用在对方电脑上操作，但对方的 Kettu 要开着。
-3. **在干活的电脑上镜像一个项目。** 面板点「镜像一个项目」，从列表里选源电脑的项目（列表来自源电脑在 Kettu 里开过会话的项目），也可以手填路径。镜像放在 `~/Mirrors/<源电脑名>/<项目目录名>`。
-4. **把镜像加成 Kettu 项目，开会话。** 在 Kettu 里添加项目，选镜像文件夹（镜像页可复制路径）。之后在这个项目里用任意 agent 直接提需求。想看这次对话改了什么，打开面板镜像页的「会话改动」。
+3. **在干活的电脑上镜像一个项目。** 面板点「镜像一个项目」，从列表里选源电脑的项目（列表来自源电脑在 Kettu 里开过会话的项目），也可以手填路径。镜像放在 `~/Mirrors/<源电脑名>/<项目目录名>`。建好后 Kettu 弹出确认卡，确认后镜像就加成了 Kettu 项目；当时没加的，在镜像页点「添加为 Kettu 项目」。
+4. **在镜像项目里开会话。** 在侧边栏打开镜像项目，用任意 agent 直接提需求。想看这次对话改了什么，打开面板镜像页的「会话改动」。
 
 面板首页最上面一行「下一步」会按当前状态提示该做什么。
 
-0.5.x 与 0.4.x 不兼容。它不读取，也不删除旧目录 `~/.kettu-remote-hand`；旧助手停用后可以自行删除该目录。插件升级后不用重装本机助手：打开面板时，本机助手会自己换成新版本（从 0.5.4 起支持）；agent 第一次调用远程助手的工具时，MCP 也会自动修复。
+0.5.x 与 0.4.x 不兼容。它不读取，也不删除旧目录 `~/.kettu-remote-hand`；旧助手停用后可以自行删除该目录。插件升级后不用重装本机助手：打开面板时，本机助手会自己换成新版本（从 0.5.4 起支持）；agent 会话启动时，插件的 MCP 也会自动修复。
 
 ## 日常使用
 
@@ -48,9 +48,9 @@ flowchart LR
 | 页面 | 内容 |
 | --- | --- |
 | 首页 | 下一步提示、本机助手、配对进度、已配对电脑（双向权限、隧道、自检）、镜像（状态、冲突和待推送数、最近同步）、运行中的命令 |
-| 安装本机助手 | 两种安装方式（发给 agent 的一段话、终端命令，都带复制按钮），检查本机助手 |
+| 安装本机助手 | 让 agent 安装（一键开会话）、终端命令（后备，带复制按钮），检查本机助手 |
 | 电脑详情 | 双向权限、隧道、自检；修改授权、逐个项目开关执行权限、撤销配对 |
-| 镜像 | 目录、计数、最近同步、当前差异；立即同步、暂停或恢复自动同步 |
+| 镜像 | 目录、计数、最近同步、当前差异；立即同步、暂停或恢复自动同步、添加为 Kettu 项目 |
 | 会话改动 | 按 Kettu 会话列出这次对话推送到源电脑的改动；点进去是总表、每个文件的净变化和推送记录 |
 | 待同步、差异 | 还没同步的路径、状态和原因，三方差异；已写回的改动看「会话改动」 |
 | 同步日志 | 每次同步的触发、方向、推送、拉取、冲突、不写回清单，分页 |
@@ -120,7 +120,7 @@ npm run bundle                    # 生成 dist/remote-hand/ 独立插件目录
 
 ```json
 {
-  "version": "0.5.5",
+  "version": "0.5.6",
   "device": { "id": "…", "name": "MacMini" },
   "peers": [{
     "id": "<对端设备 id>",
@@ -159,15 +159,15 @@ npm run bundle                    # 生成 dist/remote-hand/ 独立插件目录
 
 所有 `message` 都是不透明 JSON 对象（面板只转发，不解读），单条 ≤ 16 KiB。
 
-面板之间的消息不用 `remote.message` 的 `fromHostId` 寻址：Kettu 在这里给的是对方的设备 id，和 `remote.hosts.list`、`remote.stream.send` 用的主机 id 不同。做法是：
+面板按 `remote.message` 的 `fromHostId` 回发，它从 Kettu 0.1.83 起是发送方的主机 id（更早的版本给设备 id，配对会失败并提示升级）：
 
-- 源电脑生成 32 位十六进制配对号 `pair`，发 `{step:"offer", pair, message:M1}`，之后按 `pair` 认应答。
-- 镜像电脑不知道源电脑的主机 id，就对每台在线的已配对电脑各调一次 `pairAccept`（`hostId` 为收件电脑），各发一份 `{step:"answer", pair, to:<收件主机 id>, message:M2}`。没发起配对的电脑会忽略。
-- 源电脑回 `{step:"confirm", pair, to, message:M3}`。镜像电脑用 `to` 作源电脑的主机 id 调 `pairConfirm`；`to` 被换掉时握手证明对不上。
+- 源电脑生成 32 位十六进制配对号 `pair`，发 `{step:"offer", pair, message:M1}`，之后只认来自目标电脑、`pair` 相同的应答。
+- 镜像电脑以 `fromHostId` 调 `pairAccept`，回 `{step:"answer", pair, message:M2}`。
+- 源电脑回 `{step:"confirm", pair, message:M3}`。镜像电脑以 `fromHostId` 调 `pairConfirm`；主机 id 被换掉时握手证明对不上。
 - 失败时回 `{step:"error", pair, error}`。配对后的授权变更通知为 `{step:"refresh", from:<发送方助手设备 id>}`，接收方按 `peer.id` 找到对方。
 
 1. 源电脑：`{"op":"pairStart","hostId","hostName","level","projects"?}` → `{"value":{"message":M1}}`。`level` 必填（`full`/`projects`）；`projects` 为 `[{root, exec}]`，`level=projects` 时必填且非空，root 为源电脑绝对路径（须为 Git 工作树根，realpath 后存）。M1 10 分钟内有效。
-2. 镜像电脑：`{"op":"pairAccept","hostId":"<收件电脑的 Kettu 主机 id>","message":M1}` → `{"value":{"message":M2}}`。
+2. 镜像电脑：`{"op":"pairAccept","hostId":"<源电脑的 Kettu 主机 id>","message":M1}` → `{"value":{"message":M2}}`。
 3. 源电脑：`{"op":"pairComplete","hostId","message":M2}` → `{"value":{"peer":<peer 对象>,"message":M3}}`；此时源电脑已落盘。
 4. 镜像电脑：`{"op":"pairConfirm","hostId","message":M3}` → `{"value":{"peer":<peer 对象>}}`；此时镜像电脑已落盘。
 - 同一 hostId 已配对时 pairStart 返回 `invalid`（先 revoke/forget）。
